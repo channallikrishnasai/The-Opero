@@ -1,0 +1,13 @@
+﻿........................................................................ [ 18%]
+........................................................................ [ 37%]
+........................................................................ [ 56%]
+........................................................................ [ 75%]
+........................................................................ [ 93%]
+.......................                                                  [100%]
+============================== warnings summary ===============================
+tests/test_action_loader.py::test_discover_actions_on_real_actions_dir
+  C:\Users\prakul\Desktop\projects\The-Opero\.venv\Lib\site-packages\pywinauto\__init__.py:80: UserWarning: Revert to STA COM threading mode
+    warnings.warn("Revert to STA COM threading mode", UserWarning)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+383 passed, 1 warning in 6.09s
