@@ -1298,6 +1298,316 @@ class OperaLive:
         self.ui.write_log(f"ERR: {tool_name} — {short}")
         self.speak(f"Sir, {tool_name} encountered an error. {short}")
 
+# SpeechRequest holds a chunk of text plus policy metadata for long-form speech.
+# Defined at module level so SpeechQueue methods can reference it.
+from collections import namedtuple as _nt
+SpeechRequest = _nt(
+    "SpeechRequest",
+    "text request_id priority continuation_policy chunk_index total_chunks interruptible",
+)
+
+# SpeechQueue responsibilities:
+# enqueue()   – add a request to the ordered queue
+# start()     – begin sequential playback
+# pause()     – toggle pause state
+# resume()    – clear the pause state
+# interrupt() – cancel in‑flight turn, drain queue, bump generation
+# clear()     – cancel everything; VoiceGate generation already advanced
+# is_speaking() – True when a chunk is actively being spoken
+# current_position() – {request_id, chunk_index, total_chunks, spoken_offset}
+# chunk_text() – split a string into SpeechRequest objects
+
+# SpeechQueue – ordered queue of SpeechRequests with auto‑continuation support.
+# The driver (_run) dequeues requests, speaks each chunk via the existing
+# speak() path, and waits for _turn_done_event before enqueuing the next chunk.
+# Interruption is handled by VoiceGate.interrupt() and draining the queue.
+#
+# Expected architecture:
+# Existing response
+#    ↓
+# speech policy
+#    ↓
+# SpeechQueue
+#    ↓
+# SpeechRequest
+#    ↓
+# existing speak()
+#    ↓
+# existing Gemini/TTS playback
+#    ↓
+# turn completion (_turn_done_event)
+#    ↓
+# SpeechQueue next chunk
+#    ↓
+# repeat
+#    ↓
+# complete
+
+class SpeechQueue:
+    """Ordered queue of SpeechRequests with auto‑continuation support."""
+
+    def __init__(self, voice_gate, loop, speak_method):
+        self._vg = voice_gate
+        self._loop = loop
+        self._speak = speak_method
+        self._queue: "asyncio.Queue[SpeechRequest]" = asyncio.Queue()
+        self._running = False
+        self._paused = False
+        self._interrupted = False
+        self._current: SpeechRequest | None = None
+        self._lock = asyncio.Lock()
+
+    async def enqueue(self, req: SpeechRequest) -> None:
+        await self._queue.put(req)
+
+    async def start(self) -> None:
+        if self._running or self._interrupted:
+            return
+        self._running = True
+        self._paused = False
+        self._interrupted = False
+        self._loop.create_task(self._run())
+
+    async def pause(self) -> None:
+        self._paused = True
+
+    async def resume(self) -> None:
+        self._paused = False
+
+    async def interrupt(self) -> None:
+        self._interrupted = True
+        self._running = False
+        self._current = None
+        # drain the queue so nothing plays after the interrupt
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except Exception:
+                break
+        # VoiceGate already bumps the generation; ensure we LISTEN
+        self._vg.interrupt()
+
+    def is_speaking(self) -> bool:
+        return self._running and self._current is not None
+
+    def current_position(self) -> dict:
+        if self._current:
+            return {
+                "request_id": self._current.request_id,
+                "chunk_index": self._current.chunk_index,
+                "total_chunks": self._current.total_chunks,
+                "spoken_offset": self._current.chunk_index,
+            }
+        return {"request_id": None, "chunk_index": 0, "total_chunks": 0, "spoken_offset": 0}
+
+    def clear(self) -> None:
+        # cancelled / emptied; VoiceGate generation already advanced
+        asyncio.create_task(self.interrupt())
+
+    # ── chunking helpers ──────────────────────────────────────────────
+
+    @staticmethod
+    def _split_into_sentences(text: str) -> list[str]:
+        """Very simple sentence splitter – sufficient for the task."""
+        import re as _re
+        sentences = _re.split(r"(?<=[.!?])\s+", text)
+        return [s.strip() for s in sentences if s.strip()]
+
+    @staticmethod
+    def chunk_text(text: str, max_chunks: int = 0) -> list[SpeechRequest]:
+        """Return a list of SpeechRequest objects from *text*.
+
+        - By default each chunk is one sentence.
+        - If *max_chunks* > 0 the text is split into roughly equal parts.
+        - Sequences of digits are grouped deterministically.
+        """
+        import re as _re
+
+        # Helper: extract maximal digit runs.
+        digit_runs: list[tuple[int, int, str]] = []
+        i = 0
+        while i < len(text):
+            if text[i].isdigit():
+                j = i
+                while j < len(text) and text[j].isdigit():
+                    j += 1
+                digit_runs.append((i, j, text[i:j]))
+                i = j
+            else:
+                i += 1
+
+        # If the whole response is just a long digit string, slice it.
+        if len(digit_runs) == 1 and digit_runs[0][2]:
+            total = len(digit_runs[0][2])
+            chunk_size = max(1, total // max_chunks) if max_chunks else total
+            chunks_text: list[str] = []
+            for start in range(0, total, chunk_size):
+                chunks_text.append(digit_runs[0][2][start:start + chunk_size])
+            reqs: list[SpeechRequest] = []
+            for idx, txt in enumerate(chunks_text):
+                reqs.append(
+                    SpeechRequest(
+                        txt,
+                        request_id=f"digits_{idx}",
+                        priority=0,
+                        continuation_policy="auto",
+                        chunk_index=idx,
+                        total_chunks=len(reqs) + 1 if reqs else 1,
+                        interruptible=True,
+                    )
+                )
+            return reqs
+
+        # General text: split into sentences.
+        sentences = SpeechQueue._split_into_sentences(text)
+        if not sentences:
+            return []
+        # If max_chunks requested, merge sentences into that many parts.
+        if max_chunks and max_chunks > 0 and max_chunks < len(sentences):
+            part_size = len(sentences) // max_chunks
+            parts: list[list[str]] = []
+            for i in range(max_chunks):
+                start = i * part_size
+                end = start + part_size if i < max_chunks - 1 else len(sentences)
+                parts.append(sentences[start:end])
+            # Fallback if rounding left leftovers.
+            if len(sentences) > sum(len(p) for p in parts):
+                parts[-1].extend(sentences[len(parts):])
+            reqs: list[SpeechRequest] = []
+            for idx, part in enumerate(parts):
+                chunk_txt = " ".join(part)
+                reqs.append(
+                    SpeechRequest(
+                        chunk_txt,
+                        request_id=f"chunk_{idx}",
+                        priority=0,
+                        continuation_policy="auto",
+                        chunk_index=idx,
+                        total_chunks=len(reqs) + 1 if reqs else 1,
+                        interruptible=True,
+                    )
+                )
+            return reqs
+
+        # Default: one request per sentence.
+        reqs: list[SpeechRequest] = []
+        for idx, sent in enumerate(sentences):
+            reqs.append(
+                SpeechRequest(
+                    sent,
+                    request_id=f"sent_{idx}",
+                    priority=0,
+                    continuation_policy="auto",
+                    chunk_index=idx,
+                    total_chunks=len(sentences),
+                    interruptible=True,
+                )
+            )
+        return reqs
+
+    # ── driver ──────────────────────────────────────────────────────────
+
+    async def _run(self) -> None:
+        """Dequeue and play requests until stopped or interrupted."""
+        while self._running:
+            if self._paused:
+                await asyncio.sleep(0.1)
+                continue
+            try:
+                req: SpeechRequest = await asyncio.wait_for(
+                    self._queue.get(), timeout=0.5
+                )
+            except asyncio.TimeoutError:
+                continue
+
+            self._current = req
+            # Ensure we are in a listening state before speaking
+            if self._vg.state is not self._vg.LISTENING:
+                self._vg.clear_tail()
+                self._vg.state = self._vg.LISTENING  # type: ignore
+            # Begin speaking – this also resets the acoustic tail
+            self._vg.begin_speaking()
+            # Dispatch the chunk text to the existing speak path
+            await self._speak(req.text)
+            # Wait for the turn to complete – the authoritative signal
+            # is the _turn_done_event that Gemini raises at turn end.
+            if self._turn_done_event:
+                try:
+                    await asyncio.wait_for(
+                        self._turn_done_event.wait(), timeout=30.0
+                    )
+                except asyncio.TimeoutError:
+                    log.debug("_turn_done_event wait timed out")
+            self._vg.end_speaking()
+            self._current = None
+            # Auto‑continuation: if policy is "auto" and not interrupted,
+            # enqueue the next chunk.
+            if req.continuation_policy == "auto" and not self._interrupted:
+                if req.chunk_index + 1 < req.total_chunks:
+                    nxt = SpeechRequest(
+                        req.text,
+                        request_id=req.request_id,
+                        priority=req.priority,
+                        continuation_policy="auto",
+                        chunk_index=req.chunk_index + 1,
+                        total_chunks=req.total_chunks,
+                        interruptible=req.interruptible,
+                    )
+                    await self.enqueue(nxt)
+
+# Long‑form speak entry point
+# │──────────────────────────────────────────────────────────────────────
+# _speech_queue – shared instance (created lazily)
+# │──────────────────────────────────────────────────────────────────────
+_speech_queue: SpeechQueue | None = None
+
+def _ensure_speech_queue() -> SpeechQueue:
+    global _speech_queue
+    if _speech_queue is None:
+        _speech_queue = SpeechQueue(
+            voice_gate=self._voice_gate,
+            loop=self._loop,
+            speak_method=self.speak,
+        )
+    return _speech_queue
+
+async def speak_long(
+    self,
+    text: str,
+    *,
+    continuation_policy: str = "auto",
+    max_chunks: int = 0,
+) -> None:
+    """Speak *text* as a long‑form response.
+
+    Parameters
+    ----------
+    text: str
+        The full body of the response.
+    continuation_policy: {"auto","manual"}
+        "auto" – after each chunk the queue automatically enqueues the next
+                 chunk unless interrupted.
+        "manual" – only one chunk is sent; the caller must explicitly
+                   enqueue further chunks.
+    max_chunks: int (default 0 = auto‑sentence split)
+        Maximum number of chunks to emit. 0 means "as many as sentences".
+
+    The method enqueues the request(s) and starts the queue driver.  If
+    *continuation_policy* is "auto", OPERO will keep speaking until all
+    chunks have been delivered or the user interrupts.
+    """
+    q: SpeechQueue = self._ensure_speech_queue()
+    reqs = SpeechQueue.chunk_text(text, max_chunks=max_chunks)
+    if not reqs:
+        return
+    # Attach policy to every request
+    for r in reqs:
+        r.continuation_policy = continuation_policy
+    # Enqueue all chunks; the driver will play them sequentially.
+    for r in reqs:
+        await q.enqueue(r)
+    await q.start()
+
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
 
