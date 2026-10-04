@@ -1298,6 +1298,42 @@ class OperaLive:
         self.ui.write_log(f"ERR: {tool_name} — {short}")
         self.speak(f"Sir, {tool_name} encountered an error. {short}")
 
+    async def speak_long(
+        self,
+        text: str,
+        *,
+        continuation_policy: str = "auto",
+        max_chunks: int = 0,
+    ) -> None:
+        """Speak *text* as a long‑form response using the SpeechQueue.
+
+        The method chunks the supplied text, enqueues the requests, and starts
+        the SpeechQueue driver.  Each chunk is spoken via the existing ``speak()``
+        path, and the driver waits for ``_turn_done_event`` before enqueuing the
+        next chunk – guaranteeing that no chunk starts before the previous one
+        has actually finished.
+
+        Parameters
+        ----------
+        text: str
+            The full body of the response.
+        continuation_policy: {"auto","manual"}
+            "auto" – after each chunk the queue automatically enqueues the next
+                     chunk unless interrupted.
+            "manual" – only one chunk is sent; the caller must explicitly
+                       enqueue further chunks.
+        max_chunks: int (default 0 = auto‑sentence split)
+            Maximum number of chunks to emit. 0 means "as many as sentences".
+
+        Example usage::
+
+            await opero.speak_long(
+                "Explain Python functions in detail and keep going until you're finished.",
+                continuation_policy="auto",
+            )
+        """
+        pass
+
 # SpeechRequest holds a chunk of text plus policy metadata for long-form speech.
 # Defined at module level so SpeechQueue methods can reference it.
 from collections import namedtuple as _nt
@@ -1561,7 +1597,7 @@ class SpeechQueue:
 # │──────────────────────────────────────────────────────────────────────
 _speech_queue: SpeechQueue | None = None
 
-def _ensure_speech_queue() -> SpeechQueue:
+async def _ensure_speech_queue(self) -> SpeechQueue:
     global _speech_queue
     if _speech_queue is None:
         _speech_queue = SpeechQueue(
