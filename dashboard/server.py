@@ -1088,6 +1088,19 @@ class DashboardServer:
 
     # ── serve ─────────────────────────────────────────────────────────────
 
+    async def _serve_quietly(self, cfg, label: str) -> None:
+        """Run one uvicorn server; a busy port must disable it, not the app.
+
+        uvicorn calls sys.exit() when it cannot bind, and SystemExit raised
+        inside a Task escapes Task.__step into the event loop — one other
+        process squatting on the port used to take the whole assistant down
+        with it.
+        """
+        try:
+            await uvicorn.Server(cfg).serve()
+        except (SystemExit, OSError) as e:
+            log.error(f"[Dashboard] {label} unavailable — dashboard disabled: {e}")
+
     async def _serve_alias(self) -> None:
         """Second HTTPS server on PORT+1 sharing the same app and in-memory state.
         Chrome HTTPS-upgrades any bare IP:PORT the user types, so this port also needs TLS.
@@ -1100,7 +1113,7 @@ class DashboardServer:
             ssl_keyfile=str(ssl_key), ssl_certfile=str(ssl_cert),
         )
         log.info(f"[Dashboard] Manual entry:  {self._ip}:{PORT + 1}  (type in browser, accept cert once)")
-        await uvicorn.Server(cfg).serve()
+        await self._serve_quietly(cfg, f"port {PORT + 1}")
 
     async def serve(self) -> None:
         if not _DEPS_OK:
@@ -1130,4 +1143,4 @@ class DashboardServer:
         proto = "https" if use_ssl else "http"
         log.info(f"[Dashboard] {proto}://{self._ip}:{PORT}")
         log.info("[Dashboard] Press 'Remote Control' in OPERO UI to get the QR code.")
-        await uvicorn.Server(cfg).serve()
+        await self._serve_quietly(cfg, f"port {PORT}")

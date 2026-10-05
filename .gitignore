@@ -71,3 +71,6 @@ future-ui-qa*.png
 tools/nsis-*/
 
 tools/ffmpeg/
+
+# Playwright MCP session artifacts (page snapshots + console logs)
+.playwright-mcp/

@@ -17,6 +17,7 @@ import platform as _platform
 import re
 import sys
 import traceback
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -30,7 +31,7 @@ from core.visual import (
     register_bundled_assets,
     route_search_request,
 )
-from core.voice_state import VoiceGate, MicHealth
+from core.voice_state import VoiceGate, VoiceState, MicHealth
 from core.context import (
     current_utterance, env_cache, summarize_args, task_ctx, verdict,
 )
@@ -663,20 +664,44 @@ def _keep_context_of(exc: BaseException) -> bool:
 
 # SpeechRequest holds a chunk of text plus policy metadata for long-form speech.
 # Defined at module level so SpeechQueue methods can reference it.
-from collections import namedtuple as _nt
-SpeechRequest = _nt(
-    "SpeechRequest",
-    "text request_id priority continuation_policy chunk_index total_chunks interruptible",
-)
+from dataclasses import dataclass
+
+
+@dataclass
+class SpeechRequest:
+    """A chunk of text plus the policy metadata that drives continuation."""
+
+    text: str
+    request_id: str
+    priority: int
+    continuation_policy: str
+    chunk_index: int
+    total_chunks: int
+    interruptible: bool
+
+
+def _speech_chunk_message(text: str) -> str:
+    """Wrap a prepared chunk as an application message the model must speak.
+
+    Raw text sent through ``speak()`` arrives as a *user* turn, which the model
+    answers instead of reading.  The [TAGGED MESSAGES] contract in prompt.txt
+    is the existing route for "this line came from the application" — the same
+    one the briefing and the proactive check-in use.
+    """
+    return f"[SPEECH_CHUNK] {text}"
+
 
 # SpeechQueue responsibilities:
+# play()      – enqueue a complete long-form plan and start speaking it
 # enqueue()   – add a request to the ordered queue
 # start()     – begin sequential playback
 # pause()     – toggle pause state
 # resume()    – clear the pause state
-# interrupt() – cancel in‑flight turn, drain queue, bump generation
+# stop()      – halt playback now, remember where to resume (thread-safe)
+# interrupt() – stop() + await teardown + bump the VoiceGate generation
+# continue_from() – resume an interrupted plan at the first unspoken chunk
 # clear()     – cancel everything; VoiceGate generation already advanced
-# is_speaking() – True when a chunk is actively being spoken
+# is_speaking() – True while a chunk is actively being spoken
 # current_position() – {request_id, chunk_index, total_chunks, spoken_offset}
 # chunk_text() – split a string into SpeechRequest objects
 
@@ -709,27 +734,49 @@ SpeechRequest = _nt(
 class SpeechQueue:
     """Ordered queue of SpeechRequests with auto‑continuation support."""
 
-    def __init__(self, voice_gate, loop, speak_method):
+    def __init__(self, voice_gate, loop, speak_method, turn_done_get=None):
         self._vg = voice_gate
         self._loop = loop
         self._speak = speak_method
+        # The turn-done event belongs to OperaLive and is rebuilt on every
+        # reconnect, so it is read through a getter instead of captured.
+        self._turn_done_get = turn_done_get or (lambda: None)
         self._queue: "asyncio.Queue[SpeechRequest]" = asyncio.Queue()
+        self._plan: list[SpeechRequest] = []   # the whole answer, for resume
+        self._cursor = 0                        # plan index of the next chunk
         self._running = False
         self._paused = False
         self._interrupted = False
         self._current: SpeechRequest | None = None
-        self._lock = asyncio.Lock()
+        self._task: asyncio.Task | None = None
+
+    async def play(self, reqs, *, one_chunk: bool = False) -> None:
+        """Speak *reqs* as one long-form answer, resumable where it stops."""
+        self._plan = list(reqs)
+        self._cursor = 0
+        self._interrupted = False
+        for r in (self._plan[:1] if one_chunk else self._plan):
+            await self._queue.put(r)
+        await self.start()
 
     async def enqueue(self, req: SpeechRequest) -> None:
         await self._queue.put(req)
 
+    async def _reap(self) -> None:
+        """Wait out a cancelled driver so a restart cannot race it."""
+        task, self._task = self._task, None
+        if task is not None:
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+
     async def start(self) -> None:
-        if self._running or self._interrupted:
+        await self._reap()
+        if self._running:
             return
         self._running = True
         self._paused = False
         self._interrupted = False
-        self._loop.create_task(self._run())
+        self._task = self._loop.create_task(self._run())
 
     async def pause(self) -> None:
         self._paused = True
@@ -737,18 +784,44 @@ class SpeechQueue:
     async def resume(self) -> None:
         self._paused = False
 
-    async def interrupt(self) -> None:
+    def stop(self) -> None:
+        """Halt playback now and remember where to resume. Safe from any thread."""
         self._interrupted = True
         self._running = False
-        self._current = None
+        self._paused = False
         # drain the queue so nothing plays after the interrupt
-        while not self._queue.empty():
+        while True:
             try:
                 self._queue.get_nowait()
             except Exception:
                 break
+        task = self._task
+        if task is not None and not task.done():
+            try:
+                self._loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                task.cancel()
+
+    async def interrupt(self) -> None:
+        self.stop()
+        await self._reap()
+        self._current = None
         # VoiceGate already bumps the generation; ensure we LISTEN
         self._vg.interrupt()
+
+    async def continue_from(self) -> bool:
+        """Resume an interrupted plan at its first unspoken chunk."""
+        await self._reap()
+        if self._running or not self._plan:
+            return False
+        remaining = self._plan[self._cursor:]
+        if not remaining:
+            return False
+        self._interrupted = False
+        for r in remaining:
+            await self._queue.put(r)
+        await self.start()
+        return True
 
     def is_speaking(self) -> bool:
         return self._running and self._current is not None
@@ -784,8 +857,6 @@ class SpeechQueue:
         - If *max_chunks* > 0 the text is split into roughly equal parts.
         - Sequences of digits are grouped deterministically.
         """
-        import re as _re
-
         # Helper: extract maximal digit runs.
         digit_runs: list[tuple[int, int, str]] = []
         i = 0
@@ -801,122 +872,134 @@ class SpeechQueue:
 
         # If the whole response is just a long digit string, slice it.
         if len(digit_runs) == 1 and digit_runs[0][2]:
-            total = len(digit_runs[0][2])
-            chunk_size = max(1, total // max_chunks) if max_chunks else total
-            chunks_text: list[str] = []
-            for start in range(0, total, chunk_size):
-                chunks_text.append(digit_runs[0][2][start:start + chunk_size])
-            reqs: list[SpeechRequest] = []
-            for idx, txt in enumerate(chunks_text):
-                reqs.append(
-                    SpeechRequest(
-                        txt,
-                        request_id=f"digits_{idx}",
-                        priority=0,
-                        continuation_policy="auto",
-                        chunk_index=idx,
-                        total_chunks=len(reqs) + 1 if reqs else 1,
-                        interruptible=True,
-                    )
+            digits = digit_runs[0][2]
+            chunk_size = (
+                max(1, len(digits) // max_chunks) if max_chunks else len(digits)
+            )
+            chunks = [digits[s:s + chunk_size] for s in range(0, len(digits), chunk_size)]
+            total_chunks = len(chunks)
+            return [
+                SpeechRequest(
+                    txt,
+                    request_id=f"digits_{idx}",
+                    priority=0,
+                    continuation_policy="auto",
+                    chunk_index=idx,
+                    total_chunks=total_chunks,
+                    interruptible=True,
                 )
-            return reqs
+                for idx, txt in enumerate(chunks)
+            ]
 
         # General text: split into sentences.
         sentences = SpeechQueue._split_into_sentences(text)
         if not sentences:
             return []
-        # If max_chunks requested, merge sentences into that many parts.
-        if max_chunks and max_chunks > 0 and max_chunks < len(sentences):
+        # If max_chunks requested, merge sentences into that many parts. The
+        # last part runs to the end of the text, so every sentence lands in
+        # exactly one part — no leftovers to fold back in.
+        if max_chunks and 0 < max_chunks < len(sentences):
             part_size = len(sentences) // max_chunks
-            parts: list[list[str]] = []
-            for i in range(max_chunks):
-                start = i * part_size
-                end = start + part_size if i < max_chunks - 1 else len(sentences)
-                parts.append(sentences[start:end])
-            # Fallback if rounding left leftovers.
-            if len(sentences) > sum(len(p) for p in parts):
-                parts[-1].extend(sentences[len(parts):])
-            reqs: list[SpeechRequest] = []
-            for idx, part in enumerate(parts):
-                chunk_txt = " ".join(part)
-                reqs.append(
-                    SpeechRequest(
-                        chunk_txt,
-                        request_id=f"chunk_{idx}",
-                        priority=0,
-                        continuation_policy="auto",
-                        chunk_index=idx,
-                        total_chunks=len(reqs) + 1 if reqs else 1,
-                        interruptible=True,
-                    )
-                )
-            return reqs
-
-        # Default: one request per sentence.
-        reqs: list[SpeechRequest] = []
-        for idx, sent in enumerate(sentences):
-            reqs.append(
+            parts = [
+                sentences[i * part_size:
+                          (i + 1) * part_size if i < max_chunks - 1 else len(sentences)]
+                for i in range(max_chunks)
+            ]
+            total_chunks = len(parts)
+            return [
                 SpeechRequest(
-                    sent,
-                    request_id=f"sent_{idx}",
+                    " ".join(part),
+                    request_id=f"chunk_{idx}",
                     priority=0,
                     continuation_policy="auto",
                     chunk_index=idx,
-                    total_chunks=len(sentences),
+                    total_chunks=total_chunks,
                     interruptible=True,
                 )
+                for idx, part in enumerate(parts)
+            ]
+
+        # Default: one request per sentence.
+        total_chunks = len(sentences)
+        return [
+            SpeechRequest(
+                sent,
+                request_id=f"sent_{idx}",
+                priority=0,
+                continuation_policy="auto",
+                chunk_index=idx,
+                total_chunks=total_chunks,
+                interruptible=True,
             )
-        return reqs
+            for idx, sent in enumerate(sentences)
+        ]
 
     # ── driver ──────────────────────────────────────────────────────────
 
     async def _run(self) -> None:
-        """Dequeue and play requests until stopped or interrupted."""
-        while self._running:
-            if self._paused:
-                await asyncio.sleep(0.1)
-                continue
-            try:
-                req: SpeechRequest = await asyncio.wait_for(
-                    self._queue.get(), timeout=0.5
-                )
-            except asyncio.TimeoutError:
-                continue
+        """Dequeue and play every queued chunk, then stop.
 
-            self._current = req
-            # Ensure we are in a listening state before speaking
-            if self._vg.state is not self._vg.LISTENING:
-                self._vg.clear_tail()
-                self._vg.state = self._vg.LISTENING  # type: ignore
-            # Begin speaking – this also resets the acoustic tail
-            self._vg.begin_speaking()
-            # Dispatch the chunk text to the existing speak path
-            await self._speak(req.text)
-            # Wait for the turn to complete – the authoritative signal
-            # is the _turn_done_event that Gemini raises at turn end.
-            if self._turn_done_event:
+        One chunk per model turn: speak it, wait for turn_complete, wait for
+        the speakers to go quiet, advance the cursor, move on.  The plan is
+        already fully queued by `play()`, so there is nothing to re-enqueue —
+        re-enqueuing the chunk just spoken is what used to replay content.
+        """
+        try:
+            while self._running and not self._interrupted:
+                if self._paused:
+                    await asyncio.sleep(0.1)
+                    continue
                 try:
-                    await asyncio.wait_for(
-                        self._turn_done_event.wait(), timeout=30.0
+                    req: SpeechRequest = await asyncio.wait_for(
+                        self._queue.get(), timeout=0.5
                     )
                 except asyncio.TimeoutError:
-                    log.debug("_turn_done_event wait timed out")
-            self._vg.end_speaking()
+                    if self._queue.empty():
+                        break          # plan finished — leave the loop running
+                    continue
+                except asyncio.CancelledError:
+                    break
+
+                self._current = req
+                self._cursor = req.chunk_index
+                # Begin speaking — this also resets the acoustic tail
+                self._vg.begin_speaking()
+                done = self._turn_done_get()
+                if done is not None:
+                    done.clear()
+                # Dispatch the chunk text to the existing speak path
+                try:
+                    if not self._speak(_speech_chunk_message(req.text)):
+                        break          # no live session; nothing will answer
+                except Exception as e:
+                    log.error("[SpeechQueue] speak failed: %s", e)
+                    break
+                # Wait for the turn to complete — the authoritative signal
+                # is the _turn_done_event that Gemini raises at turn end.
+                if done is not None:
+                    try:
+                        await asyncio.wait_for(done.wait(), timeout=30.0)
+                    except asyncio.TimeoutError:
+                        log.debug("_turn_done_event wait timed out")
+                    except asyncio.CancelledError:
+                        break
+                # turn_complete marks the end of *generation*, not of playback.
+                # Let the last of the audio leave the speakers so two chunks
+                # never overlap and the user hears them as separate sentences.
+                for _ in range(100):
+                    if self._vg.state is not VoiceState.SPEAKING:
+                        break
+                    await asyncio.sleep(0.05)
+                if self._interrupted or not self._running:
+                    break
+                self._vg.end_speaking()
+                self._current = None
+                self._cursor = req.chunk_index + 1
+        finally:
+            self._running = False
             self._current = None
-            # Auto‑continuation: if policy is "auto" and not interrupted,
-            # enqueue the next chunk.
-            if req.continuation_policy == "auto" and not self._interrupted:
-                if req.chunk_index + 1 < req.total_chunks:
-                    nxt = SpeechRequest(
-                        req.text,
-                        request_id=req.request_id,
-                        priority=req.priority,
-                        continuation_policy="auto",
-                        chunk_index=req.chunk_index + 1,
-                        total_chunks=req.total_chunks,
-                        interruptible=req.interruptible,
-                    )
-                    await self.enqueue(nxt)
+            if self._vg.state is VoiceState.SPEAKING:
+                self._vg.end_speaking()
 
 # Long‑form speak entry point
 # │──────────────────────────────────────────────────────────────────────
@@ -950,6 +1033,7 @@ class OperaLive:
         self._mic_health          = MicHealth()
         self._mic_cb_failed       = False   # MIC_CALLBACK_FAILED is logged once, not per block
         self._mic_streaming       = False   # True while audio chunks are flowing since the last flush
+        self._barge_run           = 0       # consecutive mic blocks judged "not our echo"
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
         self._pending_vision       = None    # (img_bytes, mime_type, question, angle) to inject after tool response
         self._vision_cam_active    = False   # True if camera was opened for vision → auto-close after response
@@ -961,6 +1045,8 @@ class OperaLive:
         # loop as words arrive, drained by the playback loop against the audio.
         self._visemes              = VisemeStream()
         self._last_out_logged      = ""      # de-dupes a re-sent transcript tail
+        self._resume_reply         = ""      # where "Continue." picks up
+        self._out_buf              = []      # live output transcript, fed by _receive_audio
         # Push-to-talk
         self._ptt_enabled          = False
         self._ptt_held             = False
@@ -1335,6 +1421,12 @@ class OperaLive:
         # must never re-enter the conversation as user speech.
         if not self._voice_gate.accept_transcript():
             return
+        # "Stop." / "Continue." are answered here, not by the model.
+        if self.handle_speech_command(text):
+            self._last_user_speech = time.monotonic()
+            self.ui.write_log(f"You: {text}")
+            self._session_log.append(f"User: {text}")
+            return
         self._last_user_speech = time.monotonic()
         self.ui.write_log(f"You: {text}")
         self._session_log.append(f"User: {text}")
@@ -1443,6 +1535,11 @@ class OperaLive:
         # Typed turns join the session log so visual routing can see the raw
         # utterance (voice paths already append here).
         self._session_log.append(f"User: {text}")
+        # "Stop." / "Continue." must not be handed to the model: the model is
+        # the thing being stopped.
+        if self.handle_speech_command(text):
+            self.ui.write_log(f"You: {text}")
+            return
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1517,6 +1614,11 @@ class OperaLive:
     def interrupt(self) -> None:
         """Stop OPERO mid-speech: drain queued audio and open mic immediately."""
         self._interrupted = True
+        # A queued long-form plan stops at the chunk it had reached, so that
+        # "Continue." resumes there instead of starting the answer over.
+        sq = _speech_queue
+        if sq is not None:
+            sq.stop()
         q = self.audio_in_queue
         if q:
             drained = 0
@@ -1546,9 +1648,123 @@ class OperaLive:
             log.debug("continuous stop failed", exc_info=True)
         self.ui.write_log("SYS: Interrupted — listening...")
 
-    def speak(self, text: str):
-        if not self._loop or not self.session:
+    # ── Stop / Continue ──────────────────────────────────────────────────────
+    #
+    # These two commands are handled on this machine rather than by the model:
+    # a model round trip is slower than the audio still leaving the speakers,
+    # and "Stop." has to beat it.
+
+    _SAY_STOP = frozenset({
+        "stop", "stop it", "stop talking", "stop speaking", "be quiet",
+        "quiet", "shut up", "enough", "that's enough", "thats enough",
+        "halt", "silence", "cut it off",
+    })
+    _SAY_CONTINUE = frozenset({
+        "continue", "go on", "keep going", "carry on", "resume",
+        "keep talking", "please continue", "go ahead",
+    })
+
+    @staticmethod
+    def _speech_command(text: str) -> str:
+        """Return "stop" / "continue" for a bare command utterance, else ""."""
+        t = _clean_transcript(text or "").strip().lower()
+        t = t.rstrip(".!?…,;: ").strip()
+        if t in OperaLive._SAY_STOP:
+            return "stop"
+        if t in OperaLive._SAY_CONTINUE:
+            return "continue"
+        return ""
+
+    def handle_speech_command(self, text: str) -> bool:
+        """Act on a spoken or typed Stop/Continue. True when it was consumed."""
+        cmd = self._speech_command(text)
+        if not cmd:
+            return False
+        if cmd == "stop":
+            self.interrupt()
+            self.ui.write_log("SYS: Stopped — say 'continue' to resume.")
+            return True
+        loop = self._loop
+        if not loop:
+            return True
+
+        async def _resume() -> None:
+            sq = _speech_queue
+            if sq is not None and await sq.continue_from():
+                self.ui.write_log("SYS: Continuing where I stopped.")
+                return
+            await self._continue_reply()
+
+        try:
+            asyncio.run_coroutine_threadsafe(_resume(), loop)
+        except RuntimeError:
+            # The loop went away between the check above and the hand-off; the
+            # command was still consumed either way.
+            return True
+        return True
+
+    async def _continue_reply(self) -> None:
+        """Pick the model's own reply back up from its continuation point."""
+        if not self.session:
+            self.ui.write_log("SYS: Nothing to continue — no live session.")
             return
+        txt = self._resume_reply or self._resume_point(" ".join(self._out_buf))
+        if self._interrupted:
+            # Let the turn we just cut short close before opening a new one —
+            # otherwise its tail would still be discarded as interrupted.
+            done = self._turn_done_event
+            if done is not None:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(done.wait(), timeout=3.0)
+            # ponytail: the Live client has no server-side interrupt, so a slow
+            # cut turn may still be streaming here; its tail then plays under
+            # the resumed answer until turn_complete lands.
+        self._interrupted = False   # re-open the session no matter what
+        self._resume_reply = ""
+        if txt:
+            prompt = (
+                "[CONTINUE_SPEECH] You were interrupted mid-answer. Everything "
+                f"that had already been heard is: {txt!r}\n"
+                "Resume from the sentence after it. Never repeat anything that "
+                "was quoted. Keep going until the answer is finished. Do not "
+                "call any tools."
+            )
+        else:
+            prompt = (
+                "[CONTINUE_SPEECH] You were interrupted mid-answer. Carry on "
+                "from where you stopped without repeating anything you already "
+                "said. Keep going until the answer is finished. Do not call "
+                "any tools."
+            )
+        self.speak(prompt)
+        self.ui.write_log("SYS: Continuing from where I stopped.")
+
+    @staticmethod
+    def _resume_point(txt: str) -> str:
+        """Trim *txt* back to its last full sentence; '' when too short to reuse."""
+        txt = txt.strip()
+        if len(txt) < _REPEAT_MIN:
+            return ""
+        ends = list(re.finditer(r"[.!?][\"'’)\]]?(?:\s|$)", txt))
+        if ends:
+            txt = txt[: ends[-1].end()].strip()
+        return txt
+
+    def _save_resume_reply(self, buf) -> None:
+        """Remember how far a reply had got, cut back to the last full sentence.
+
+        The trailing partial sentence is dropped rather than resumed from: it
+        may have been half spoken, so it is replayed whole on "Continue." —
+        losing words would be worse than hearing one sentence twice.
+        """
+        txt = self._resume_point(" ".join(buf))
+        if txt:
+            self._resume_reply = txt
+
+    def speak(self, text: str) -> bool:
+        """Hand *text* to the model to say. False when there is no live session."""
+        if not self._loop or not self.session:
+            return False
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1556,6 +1772,7 @@ class OperaLive:
             ),
             self._loop
         )
+        return True
 
     def speak_error(self, tool_name: str, error: str):
         short = str(error)[:120]
@@ -1569,6 +1786,7 @@ class OperaLive:
                 voice_gate=self._voice_gate,
                 loop=self._loop,
                 speak_method=self.speak,
+                turn_done_get=lambda: self._turn_done_event,
             )
         return _speech_queue
 
@@ -1597,20 +1815,18 @@ class OperaLive:
         *continuation_policy* is "auto", OPERO will keep speaking until all
         chunks have been delivered or the user interrupts.
         """
-        q: SpeechQueue = self._ensure_speech_queue()
+        q: SpeechQueue = await self._ensure_speech_queue()
         reqs = SpeechQueue.chunk_text(text, max_chunks=max_chunks)
         if not reqs:
             return
         # Attach policy to every request
         for r in reqs:
             r.continuation_policy = continuation_policy
-        # Enqueue all chunks; the driver will play them sequentially.
-        for r in reqs:
-            await q.enqueue(r)
-        await q.start()
+        # Hand the whole plan to the driver; it speaks chunk by chunk and
+        # remembers where it got to, so "Continue." can pick it back up.
+        await q.play(reqs, one_chunk=(continuation_policy == "manual"))
 
     def _build_config(self) -> types.LiveConnectConfig:
-        from datetime import datetime
 
         # Load customization from config
         try:
@@ -2131,6 +2347,26 @@ class OperaLive:
 
         loop.call_soon_threadsafe(_put_end)
 
+    def _barge_classify(self, indata) -> bool:
+        """True when this mic block is a voice that is not our own echo."""
+        if not self._echo._hist:
+            # We do not yet know what we are playing, so there is nothing to
+            # subtract — calling room noise "a user" here is how a barge-in
+            # would fire before the first word was even out.
+            return False
+        try:
+            return self._echo.is_user_speech(
+                indata, SEND_SAMPLE_RATE, _pcm_level(indata))
+        except Exception:
+            return False
+
+    def _on_barge_in(self) -> None:
+        """The user talked over us: cut the answer and open the mic."""
+        if self._voice_gate.accept_mic():
+            return          # already stopped — a second trigger, ignore it
+        log.info("[OPERO] 🙋 Barge-in — cutting the reply short")
+        self.interrupt()
+
     async def _listen_audio(self):
         log.info("[OPERO] 🎤 Mic started")
         loop = asyncio.get_event_loop()
@@ -2164,14 +2400,19 @@ class OperaLive:
                 # the echo of what we are playing right now", sustained long enough
                 # that a cough or a keystroke cannot trigger it.
                 if opero_speaking:
-                    # Nothing is streamed while OPERO talks.
-                    #
-                    # Interrupting by voice used to live here: `EchoGuard` can pick a
-                    # user out from under our own echo, and `core/echo.py` still does
-                    # that for the tail below. Re-enabling is small — classify each
-                    # block here and call interrupt() after `required_blocks` of
-                    # agreement — but it depends on the listener's room, so it stays
-                    # out until it can be tried on real hardware.
+                    # Nothing is streamed while OPERO talks, but the mic is
+                    # still classified locally: "Stop." has to be heard *during*
+                    # the speech it stops. EchoGuard subtracts what we are
+                    # playing, so a second voice survives it while our own echo
+                    # cancels to almost nothing. `required_blocks` of agreement
+                    # is what keeps a cough or a keystroke cutting an answer off.
+                    if self._barge_classify(indata):
+                        self._barge_run += 1
+                        if self._barge_run >= self._echo.required_blocks:
+                            self._barge_run = 0
+                            loop.call_soon_threadsafe(self._on_barge_in)
+                    else:
+                        self._barge_run = 0
                     self._mic_stream_pause(loop)
                     return
 
@@ -2338,7 +2579,7 @@ class OperaLive:
 
     async def _receive_audio(self):
         log.info("[OPERO] 👂 Recv started")
-        out_buf, in_buf = [], []
+        self._out_buf, in_buf = [], []
 
         try:
             while True:
@@ -2385,8 +2626,8 @@ class OperaLive:
                             # out_buf had been flushed and emptied, the repeat
                             # sailed straight back in, which logged the answer
                             # twice AND made the avatar mouth it twice.
-                            if txt and not _is_repeat_chunk(txt, out_buf):
-                                out_buf.append(txt)
+                            if txt and not _is_repeat_chunk(txt, self._out_buf):
+                                self._out_buf.append(txt)
                                 # Hand the words to the mouth as they arrive, so
                                 # the avatar can form the consonants the audio
                                 # alone cannot show. Pure string work — it adds
@@ -2414,15 +2655,27 @@ class OperaLive:
                             # If this turn_complete ends an interrupted response, clear the
                             # flag and skip all further processing for that turn.
                             if self._interrupted:
+                                # Everything heard so far is the continuation
+                                # point "Continue." resumes from.
+                                self._save_resume_reply(self._out_buf)
                                 self._interrupted = False
                                 in_buf  = []
-                                out_buf = []
+                                self._out_buf = []
                                 self._live_utterance = ""
                                 self._visemes.reset()
                                 continue
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
+                                if self.handle_speech_command(full_in):
+                                    # Consumed on this machine; the model's own
+                                    # reply to it is noise, so drop it.
+                                    self.ui.write_log(f"You: {full_in}")
+                                    self._session_log.append(f"User: {full_in}")
+                                    in_buf = []
+                                    self._live_utterance = ""
+                                    self._out_buf = []
+                                    continue
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
@@ -2435,7 +2688,7 @@ class OperaLive:
                             in_buf = []
                             self._live_utterance = ""   # now carried by the session log
 
-                            full_out = " ".join(out_buf).strip()
+                            full_out = " ".join(self._out_buf).strip()
                             # Second line of defence: even if a repeat slips
                             # into a *fresh* buffer after a flush, never log the
                             # same answer (or a tail of it) twice in a row.
@@ -2452,7 +2705,7 @@ class OperaLive:
                                         "text": full_out,
                                         "ts": datetime.now().isoformat(),
                                     }))
-                            out_buf = []
+                            self._out_buf = []
 
                             if self._vision_close_pending:
                                 # This turn_complete IS the vision answer — close camera + release busy flag
@@ -3098,6 +3351,13 @@ class OperaLive:
                 # start shutdown — resulting in "executor after shutdown" errors).
                 # Voluntary reconnect (voice change) — not an error. Rebuild the
                 # session immediately with no backoff and no scary logs.
+                # A cancelled supervisor must actually stop. This handler used
+                # to catch CancelledError, classify it as a network fault and
+                # reconnect — so nothing that awaited this task (shutdown, a
+                # voice-engine switch, the app closing) could ever end it, and
+                # the session kept running with no one left to read its output.
+                if isinstance(e, asyncio.CancelledError):
+                    raise
                 if _is_reconnect_signal(e):
                     log.info("[OPERO] Voluntary reconnect requested.")
                     if not _keep_context_of(e):
