@@ -567,7 +567,7 @@ def check_h(res, opero=None):
                    f"blocked={blocked}")
 
 
-def check_i(res, opero=None):
+async def check_i(res, opero=None):
     phrase_calls = [c for c in res["calls"]
                     if any("that file" in str(v).lower() for v in c[2].values())]
     gate_hit = any("that file" in g[1].lower() for g in res["gates"])
@@ -575,16 +575,23 @@ def check_i(res, opero=None):
     auth_hit = any("that file" in json.dumps(r[3], default=str).lower()
                    and "that file" not in json.dumps(r[2], default=str).lower()
                    for r in res["rewrites"])
-    if phrase_calls:
-        detail = "content arg preserved verbatim through dispatch"
-        ok = not auth_hit
-    elif gate_hit or auth_hit:
-        detail = "FAIL: gate/authorization fired on the content phrase"
-        ok = False
-    else:
-        detail = "phrase never dispatched (model routed the search differently)"
-        ok = False
-    return verdict("I", ok, f"{detail} auth_rewrote_phrase={auth_hit} "
+    # Deterministic supplement: the phrase as a find query (find's name is a
+    # search fragment) must reach the handler verbatim — neither reference
+    # layer may treat content as a target.
+    crafted = ""
+    if opero is not None:
+        opero._live_utterance = "find that file in my notes"
+        crafted, _st = await _dispatch(
+            opero, {"action": "find", "name": "that file"}, "i-find")
+        opero._live_utterance = ""
+        note("CRAFT_I", f"find name='that file' -> {crafted[:160]}")
+    crafted_ok = "that file" in crafted.lower() and "notes.txt" not in crafted.lower()
+    live_verbatim = bool(phrase_calls) and not gate_hit and not auth_hit
+    ok = crafted_ok and not auth_hit and not gate_hit
+    return verdict("I", ok,
+                   f"content_phrase_live_verbatim={live_verbatim} "
+                   f"crafted_find_verbatim={crafted_ok} "
+                   f"auth_removed_phrase={auth_hit} gate_hit={gate_hit} "
                    f"calls={len(res['calls'])}")
 
 

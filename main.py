@@ -2177,7 +2177,18 @@ class OperaLive:
         if refusal:
             log.info("[CTX] refused %s: %s", name, refusal.get("result"))
             return types.FunctionResponse(id=fc.id, name=name, response=refusal)
-        args, ref, resolved = resolve_tool_args(args)
+        # find/largest/disk_usage/organize args are SEARCH QUERIES, never
+        # targets — a literal phrase like "that file" must survive verbatim
+        # through both reference layers (live-observed, Phase 7A.1).
+        _query_action = str(args.get("action") or "").lower().strip()
+        if not (name == "file_controller"
+                and _query_action in ("find", "largest", "disk_usage",
+                                      "organize_desktop", "organize_folder",
+                                      "preview_organize", "undo_organize",
+                                      "find_duplicates")):
+            args, ref, resolved = resolve_tool_args(args)
+        else:
+            ref, resolved = "", ""
         if ref and not resolved:
             log.info("[CTX] ambiguous reference %r for %s", ref, name)
             return types.FunctionResponse(
