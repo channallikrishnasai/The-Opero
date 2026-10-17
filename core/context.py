@@ -23,6 +23,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from .telemetry import record
@@ -61,7 +62,9 @@ _KIND_WORDS = (
     ("url", "url"),
     ("program", "application"),
 )
-_PREV_MARKERS = ("previous", "earlier one", "other one", "the one before", "before that")
+_PREV_MARKERS = ("previous", "prior", "earlier one", "other one", "the one before", "before that")
+# Word-boundary match so "priority file" is not a "prior" marker.
+_PREV_RE = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in _PREV_MARKERS) + r")\b")
 
 # Which argument identifies WHAT a tool acted on, for the recent-actions line.
 _TARGET_KEYS = (
@@ -343,9 +346,19 @@ class TaskContext:
         return None
 
     def resolve(self, phrase: str) -> dict | None:
-        """Deterministic reference resolution for 'it' / 'that tab' / 'the
-        previous one' / 'the second result'. Returns the matching resource or
-        None — never guesses."""
+        """Deterministic reference resolution — precedence (Phase 7A.1), the
+        request's words, never a guess:
+          1. explicit name/path in the request → authorize_dispatch treats
+             the literal as the target before this method is consulted
+          2. ordinal ("the second one")        → against the last result set
+          3. previous marker ("previous/prior/earlier/other/before that")
+                                               → the resource BEFORE the
+             current one (None — never the current one — when the history
+             has nothing before it)
+          4. kind pronoun ("that file", "it")  → the current resource of
+             that kind, most recent first
+          5. nothing matches                   → None; the caller must ask
+        """
         text = (phrase or "").strip().lower()
         if not text:
             return None
@@ -369,7 +382,7 @@ class TaskContext:
             return {"kind": k, "id": lab, "label": f"result {pos + 1}: {lab}",
                     "verified": False, "ts": self._clock()}
 
-        if any(marker in text for marker in _PREV_MARKERS):
+        if _PREV_RE.search(text):
             return self.previous_resource(kind)
         return self.current_resource(kind)
 
@@ -413,11 +426,236 @@ class TaskContext:
                 lines.append(f"  - {rec['tool']}{target} → {rec['outcome']}")
         lines.append('Words like "it", "this", "that", "there", "the file we just '
                      'found" or "the one I opened" refer to the current resource; '
-                     '"previous/other one" to the one before it; ordinals ("the '
-                     'second result") to the last result list above. If a reference '
+                     '"previous/prior/other one" to the one before it; ordinals ("the '
+                     'second result") to the last result list above. A filename or '
+                     'path the user says explicitly always wins over those rules. '
+                     'Destructive file actions on an ambiguous reference are refused '
+                     'before they run — ask which one was meant. If a reference '
                      'is wrong, correct it with context_note (correct=...) — do not '
                      'keep arguing with the wrong target. If nothing fits, ask.')
         return "\n".join(lines)
+
+
+# Tool args whose value NAMES the target a tool acts on. Content args
+# (text, query, topic) are deliberately absent — user content is never rewritten.
+_RESOLVE_KEYS = ("path", "file_path", "name", "target", "app_name", "url", "destination")
+
+# Words that make a bare noun phrase a reference rather than a literal name.
+_REFERENCE_TOKENS = frozenset({
+    "it", "this", "that", "these", "those", "them", "they", "one", "ones",
+    "previous", "prior", "earlier", "latter", "same",
+})
+_DETERMINERS = frozenset({"the", "this", "that", "my", "our", "a", "an", "these", "those"})
+_KIND_VOCAB = frozenset(w for w, _ in _KIND_WORDS)
+
+
+def _is_reference(text: str) -> bool:
+    """True when a target arg reads as a reference ('that file', 'the second
+    one', 'it') instead of a literal name. Conservative: longer than 8 words
+    or containing none of these signals is treated as a literal."""
+    words = re.findall(r"[a-z0-9']+", (text or "").lower())
+    if not 0 < len(words) <= 8:
+        return False
+    if _ORDINAL_RE.search(text):
+        return True
+    if any(w in _REFERENCE_TOKENS for w in words):
+        return True
+    # bare kind phrase: "the file", "that folder"
+    return words[0] in _DETERMINERS and words[-1] in _KIND_VOCAB
+
+
+def resolve_tool_args(args: dict, ctx: TaskContext | None = None) -> tuple[dict, str, str]:
+    """Deterministic reference resolution for tool target args.
+
+    Returns (args, ref, resolved):
+      ref == ""              → nothing to do, args untouched
+      ref and resolved       → arg rewritten to the resolved identifier
+      ref and resolved == "" → no match — the CALLER must ask the user,
+                               never dispatch the raw reference phrase.
+
+    ponytail: resolution is recency-based (current/previous resource or the
+    last result set); upgrade to fuzzy label ranking
+    (actions.file_controller.rank_matches) if wrong picks show up in practice.
+    """
+    if ctx is None:
+        ctx = task_ctx()
+    for key in _RESOLVE_KEYS:
+        value = str(args.get(key) or "").strip()
+        if not value or not _is_reference(value):
+            continue
+        hit = ctx.resolve(value)
+        if hit and hit.get("id"):
+            out = dict(args)
+            out[key] = str(hit["id"])
+            return out, value, str(hit["id"])
+        return dict(args), value, ""
+    return args, "", ""
+
+
+# ── utterance-keyed dispatch authorization (Phase 7A.1) ─────────────────────
+# The REQUEST decides what a tool may act on. Model-chosen args are exactly
+# the channel a wrong pre-resolution travelled through live ("open the
+# previous file" dispatched to the CURRENT file), so a reference in the
+# request is resolved here, deterministically, before dispatch — and a
+# destructive action on a reference that does not resolve to one existing
+# target is refused instead of guessing.
+
+# file_controller actions that change or remove user data.
+DESTRUCTIVE_ACTIONS = frozenset({"delete", "move", "rename", "write", "copy"})
+# Actions whose args name the object acted on (rewritable on a unique
+# reference match). find/largest/disk_usage/organize_* and create_* stay
+# untouched: their args are queries or names of NEW things, never a
+# reference to something the user pointed at.
+_REWRITE_ACTIONS = DESTRUCTIVE_ACTIONS | frozenset({"read", "info"})
+# The tools this governs: file_controller (path/name contract) and open_app
+# (app_name carries file paths as often as app names).
+_AUTHORIZED_TOOLS = frozenset({"file_controller", "open_app"})
+
+# An explicit filename or path anywhere in the request beats context
+# resolution — the user said exactly what they mean.
+_EXPLICIT_RE = re.compile(r"[\w\-]+\.[A-Za-z0-9]{1,5}\b|[/\\]")
+_LITERAL_SPAN_RE = re.compile(r"[\w\-\\/.:]+\.[A-Za-z0-9]{1,5}")
+
+_KIND_VOC_R = (r"files?|folders?|directories|windows?|tabs?|apps?|applications?"
+               r"|programs?|pages?|sites?|urls?|browser")
+_DETERMINER_R = r"the|this|that|my|our|a|an|these|those"
+# Reference phrases as they appear in a request: "that file", "the second
+# one", "the previous folder", "the other one", "it".
+_UTTER_REF_RE = re.compile(
+    rf"\b(?:{_DETERMINER_R})(?:\s+[\w'-]+){{0,2}}\s+(?:{_KIND_VOC_R})\b"
+    rf"|\b(?:previous|prior|earlier|latter)(?:\s+(?:{_KIND_VOC_R}))?"
+    rf"|(?:\bthe\s+)?(?:one\s+before|before\s+that|other\s+one)\b"
+    rf"|\b(?:it|this|that|these|those|one|ones|them|they)\b"
+    rf"|\b(?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th"
+    rf"|seventh|7th|eighth|8th|last|final)\b",
+    re.I)
+
+
+def _basename_of(args: dict) -> str:
+    """The filename a tool call names, whichever target key carried it."""
+    value = str(args.get("name") or args.get("app_name") or args.get("file_path")
+                or args.get("path") or args.get("target") or "")
+    value = value.strip().strip('"').replace("/", "\\").rstrip("\\")
+    return value.rsplit("\\", 1)[-1].lower()
+
+
+def _ambiguous_refusal(what: str) -> dict:
+    return {
+        "result": (f"The request referred to {what!r}, which does not resolve "
+                   "to exactly one target — refused to guess. Ask the user "
+                   "which one they mean."),
+        "status": "ambiguous_reference",
+    }
+
+
+def _canonical_target(name: str, ident: str, ctx: TaskContext) -> dict | None:
+    """Place a resolved identifier on the tool's target keys, in the
+    canonical form (path=<the thing>, name empty). None when a bare label
+    has no folder to join it to."""
+    ident = str(ident).strip()
+    if not ident:
+        return None
+    if "/" in ident or "\\" in ident:
+        placed = ident
+    elif ctx.current_folder:
+        placed = str(Path(str(ctx.current_folder)) / ident)
+    else:
+        return None
+    return {"app_name": placed} if name == "open_app" else {"path": placed, "name": ""}
+
+
+def _target_exists(canon: dict) -> bool:
+    """Does the canonical target resolve to something that is really there
+    (and inside the safe roots)? A context claim is not proof."""
+    try:
+        from actions.file_controller import _is_safe_path, _resolve_path
+        target = _resolve_path(str(canon.get("path") or ""))
+        return _is_safe_path(target) and target.exists()
+    except Exception:
+        return False
+
+
+def authorize_dispatch(name: str, args: dict, utterance: str,
+                       ctx: TaskContext | None = None) -> tuple[dict, dict | None]:
+    """Utterance-keyed target authorization (Phase 7A.1).
+
+    Rules, in order:
+      explicit filename/path in the request → that literal is the target
+                                               (multi-literal: only reach it
+                                               when the model already picked
+                                               one of them; destructive gets
+                                               a refusal rather than a guess)
+      a reference in the request ("that file", "the previous one", "the
+      second one")                          → deterministic TaskContext
+                                               resolution: unique → args are
+                                               canonicalised to that target
+                                               (destructive additionally
+                                               requires it to exist);
+                                               missing/ambiguous → destructive
+                                               REFUSED, read-only passes
+      no reference                           → args untouched
+    Only target keys are ever written (path/name/app_name); content args
+    (text/query/topic and the like) are never rewritten. Returns (args,
+    refusal); refusal is a FunctionResponse-shaped dict.
+    ponytail: file_controller + open_app only — add a tool here when a live
+    bypass shows up on another one.
+    """
+    if name not in _AUTHORIZED_TOOLS:
+        return args, None
+    text = (utterance or "").strip()
+    if not text:
+        return args, None
+    if ctx is None:
+        ctx = task_ctx()
+    action = (str(args.get("action") or "").lower().strip()
+              if name == "file_controller" else "open")
+    destructive = action in DESTRUCTIVE_ACTIONS
+    rewriteable = name == "open_app" or action in _REWRITE_ACTIONS
+
+    # 1. The user named the target — a literal beats any context resolution.
+    if _EXPLICIT_RE.search(text):
+        if not rewriteable:
+            return args, None
+        bases: dict[str, str] = {}            # basename -> literal span
+        for lit in _LITERAL_SPAN_RE.findall(text):
+            base = Path(lit.replace("\\", "/")).name.lower()
+            if base:
+                bases.setdefault(base, lit)
+        if not bases:
+            return args, None
+        if _basename_of(args) in bases:
+            return args, None
+        if len(bases) == 1:
+            canon = _canonical_target(name, next(iter(bases.values())), ctx)
+            if canon is not None:
+                out = dict(args)
+                out.update(canon)
+                return out, None
+        if destructive:
+            return dict(args), _ambiguous_refusal(" / ".join(sorted(bases)))
+        return args, None
+
+    # 2. A reference in the request resolves against the task context.
+    m = _UTTER_REF_RE.search(text)
+    if not m or not rewriteable:
+        return args, None
+    ref = m.group(0)
+    hit = ctx.resolve(ref)
+    ident = str(hit.get("id") or "") if hit else ""
+    canon = _canonical_target(name, ident, ctx) if ident else None
+    if canon is None:
+        if destructive:
+            return dict(args), _ambiguous_refusal(ref)
+        return args, None
+    if _basename_of(args) == _basename_of(canon):
+        return args, None                      # the model agrees; no rewrite
+    if destructive and not _target_exists(canon):
+        # Acting on a target that is not there would be theatre; and silently
+        # dispatching the model's pick is exactly the bypass this closes.
+        return dict(args), _ambiguous_refusal(ref)
+    out = dict(args)
+    out.update(canon)
+    return out, None
 
 
 # ── process-wide singletons (double-checked locking, like get_visual_router) ──

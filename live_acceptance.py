@@ -8,6 +8,11 @@ drives the acceptance sequence from the report:
     3. "Stop."     -> must go silent at once
     4. "Continue." -> must resume after the cut, not from the start
     5. "What is 2+2?" -> a normal short answer must still work
+    6. "Switch to female voice." / "...male..." / "...default..." -> local
+       command, session rebuilt with that voice_name on the wire, no Gemini
+       "I cannot change my voice" answer; "Speak English." must NOT move
+       the profile
+    7. "Count from 1 to 500." + Stop/Continue regression after the switches
 
 Nothing here is simulated: every timestamp is taken against the running session,
 the voice gate and the audio queue. The user's words go in through
@@ -32,7 +37,12 @@ M.get_wake_word_enabled = lambda: False
 M.get_brief_enabled = lambda: False
 M.get_proactive_audio_enabled = lambda: False
 
-PROMPT = "Explain Python functions in detail and keep going until you're finished."
+# The voice runtime is what is under test; a tool-calling turn (the model
+# reached for the code-analysis tool on the old prompt twice and the tool
+# never returned, hanging the turn) takes the session out of the experiment.
+PROMPT = ("Explain Python functions in detail and keep going until you're "
+          "finished. Answer only in plain speech — do not call any tools.")
+COUNT = "Count from 1 to 500. Answer only in plain speech — do not call any tools."
 FOLLOWUP = "What is 2+2?"
 
 T0 = time.monotonic()
@@ -98,11 +108,53 @@ async def wait_until(fn, timeout, poll=0.02):
     return True
 
 
+async def wait_silent(opero, timeout=45):
+    return await wait_until(lambda: silent(opero), timeout, poll=0.1)
+
+
+async def voice_switch(opero, text, pid, label):
+    """Typed voice command -> profile saved, session rebuilt, new voice
+    confirms itself. Returns False on any miss."""
+    old = opero.session
+    note("VOICE_CMD", text)
+    opero._on_text_command(text)
+    if not await wait_until(lambda: M.active_profile_id() == pid, 10):
+        note("FAIL", f"{label}: profile stayed {M.active_profile_id()}")
+        return False
+    note("PROFILE_SAVED", f"{label}: active={pid}")
+    if not await wait_until(
+            lambda: opero.session is not None and opero.session is not old, 30):
+        note("FAIL", f"{label}: session was not rebuilt")
+        return False
+    note("SESSION_REBUILT", f"{label}: new session object")
+    if await wait_until(lambda: snapshot(opero)["state"] == "SPEAKING", 25):
+        note("VOICE_CONFIRM", f"{label}: confirmation spoken on the NEW session")
+        await wait_silent(opero)
+    else:
+        note("VOICE_CONFIRM", f"{label}: no confirmation audio (noted, not fatal)")
+    return True
+
+
+async def ask_and_wait(opero, text, label, timeout=30):
+    await wait_silent(opero)
+    t = time.monotonic()
+    note("ASK", f"{label}: {text}")
+    opero._on_text_command(text)
+    if not await wait_until(lambda: snapshot(opero)["state"] == "SPEAKING",
+                            timeout):
+        note("FAIL", f"{label}: no audio for {text!r}")
+        return False
+    note("REPLY_START", f"{label}: {time.monotonic() - t:.2f} s after the ask")
+    return True
+
+
 def _trace(opero):
     """Record who calls interrupt()/handle_speech_command — the acceptance
     failure is a cut nobody asked for, and the caller is not in the log."""
     raw_interrupt = opero.interrupt
     raw_hsc = opero.handle_speech_command
+    raw_hvc = opero.handle_voice_command
+    raw_build = opero._build_config
 
     def interrupt():
         stack = [f"{os.path.basename(f.filename)}:{f.lineno}:{f.name}"
@@ -120,8 +172,27 @@ def _trace(opero):
              f"interrupted={opero._interrupted}")
         return r
 
+    def hvc(text):
+        r = raw_hvc(text)
+        note("VOICE_CMD_RESULT",
+             f"{text[:60]!r} consumed={r} profile={M.active_profile_id()}")
+        return r
+
+    def build():
+        # The proof for "the session actually uses this voice": read the name
+        # out of the very config that is handed to client.aio.live.connect.
+        cfg = raw_build()
+        try:
+            v = cfg.speech_config.voice_config.prebuilt_voice_config.voice_name
+        except Exception:
+            v = None
+        note("SESSION_CONFIG", f"voice_name={v} profile={M.active_profile_id()}")
+        return cfg
+
     opero.interrupt = interrupt
     opero.handle_speech_command = hsc
+    opero.handle_voice_command = hvc
+    opero._build_config = build
 
 
 async def acceptance(opero):
@@ -202,6 +273,75 @@ async def acceptance(opero):
         return False
     note("SHORT_REPLY", f"{time.monotonic() - t_q2:.2f} s after the question")
     await asyncio.sleep(6.0)
+
+    # ── 6. voice profile switching ──────────────────────────────────────────
+    await wait_silent(opero)
+    for text, pid, label in (
+        ("Switch to female voice.", "female", "FEMALE"),
+        ("Switch to male voice.", "male", "MALE"),
+    ):
+        if not await voice_switch(opero, text, pid, label):
+            return False
+        if not await ask_and_wait(opero, "Tell me one sentence.", label):
+            return False
+        await wait_silent(opero)
+
+    # E: a LANGUAGE command must not move the profile or rebuild the session.
+    old_sess = opero.session
+    note("ASK", "LANGUAGE: Speak English.")
+    opero._on_text_command("Speak English.")
+    spoke = await wait_until(lambda: snapshot(opero)["state"] == "SPEAKING", 30)
+    note("LANGUAGE_REPLY", "spoken" if spoke else
+         "model switched language without a spoken ack")
+    await wait_silent(opero)
+    ok_lang = (M.active_profile_id() == "male" and opero.session is old_sess)
+    if ok_lang:
+        note("LANGUAGE_OK",
+             f"profile still {M.active_profile_id()}, same session")
+    else:
+        note("FAIL", f"'Speak English.' moved the voice: "
+                     f"profile={M.active_profile_id()} "
+                     f"rebuilt={opero.session is not old_sess}")
+        return False
+
+    if not await voice_switch(opero, "Switch to default voice.", "default",
+                              "DEFAULT"):
+        return False
+
+    # Never an answer to a local command — the command must never reach it.
+    refusals = [line for (_t, line) in LOGS if "cannot change" in line.lower()]
+    if refusals:
+        note("FAIL", f"Gemini answered a voice command: {refusals[0]!r}")
+        return False
+    note("NO_VOICE_REFUSAL", f"no Gemini voice refusal in {len(LOGS)} log lines")
+
+    # ── 7. Stop/Continue regression after the switches ──────────────────────
+    await wait_silent(opero)
+    count_prompt = COUNT
+    note("ASK", count_prompt)
+    opero._on_text_command(count_prompt)
+    if not await wait_until(lambda: snapshot(opero)["state"] == "SPEAKING", 30):
+        note("FAIL", f"no audio for the count prompt; {snapshot(opero)}")
+        return False
+    await asyncio.sleep(8.0)
+    t_stop = time.monotonic()
+    note("STOP_CMD", "Stop. (post-voice-switch)")
+    opero._on_text_command("Stop.")
+    if not await wait_until(lambda: silent(opero), 5, poll=0.01):
+        note("FAIL", f"post-switch Stop still audible "
+                     f"{(time.monotonic() - t_stop) * 1000:.0f} ms; "
+                     f"{snapshot(opero)}")
+        return False
+    note("SILENT_POST_SWITCH",
+         f"{(time.monotonic() - t_stop) * 1000:.0f} ms after Stop")
+    note("CONTINUE_CMD", "Continue. (post-voice-switch)")
+    t_cont = time.monotonic()
+    opero._on_text_command("Continue.")
+    if not await wait_until(lambda: snapshot(opero)["state"] == "SPEAKING", 30):
+        note("FAIL", f"post-switch Continue never resumed; {snapshot(opero)}")
+        return False
+    note("RESUMED_POST_SWITCH", f"{time.monotonic() - t_cont:.2f} s after Continue.")
+    await wait_silent(opero)
     return True
 
 
@@ -271,6 +411,6 @@ def main():
 
 
 if __name__ == "__main__":
-    threading.Timer(480, lambda: (print("HARD TIMEOUT", flush=True),
+    threading.Timer(600, lambda: (print("HARD TIMEOUT", flush=True),
                                   os._exit(2))).start()
     main()

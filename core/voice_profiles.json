@@ -1,0 +1,24 @@
+{
+  "_active": "default",
+  "default": {
+    "display_name": "Default",
+    "language": "en-US",
+    "provider": "gemini",
+    "style": "neutral",
+    "voice_name": "Charon"
+  },
+  "female": {
+    "display_name": "Female",
+    "language": "en-US",
+    "provider": "gemini",
+    "style": "neutral",
+    "voice_name": "Kore"
+  },
+  "male": {
+    "display_name": "Male",
+    "language": "en-US",
+    "provider": "gemini",
+    "style": "neutral",
+    "voice_name": "Puck"
+  }
+}

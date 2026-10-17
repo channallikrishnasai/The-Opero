@@ -1,5 +1,7 @@
+import json
 import os
 import shutil
+import time
 import platform
 from functools import lru_cache
 from pathlib import Path
@@ -67,24 +69,37 @@ def _undo_write(target: Path, previous: str | None):
 
 
 def _restore_from_trash(original: Path) -> str:
-    """Best-effort undelete.
+    """Best-effort undelete — success is claimed only when the file is back.
 
     delete_file uses send2trash, which is the right call: the file lands in the
     Recycle Bin / Trash where the person can also find it themselves. Getting it
     back out again is shell work and only reliable on Windows, where pywin32 is
-    already a dependency. Everywhere else this says where the file is instead of
-    pretending it failed — the file is not lost either way."""
+    already a dependency. The shell verb is asynchronous: after UNDELETE the
+    file is polled for before anything is claimed. Everywhere else (and on any
+    miss) this says where the file is instead of pretending it worked — the
+    file is not lost either way."""
     if _OS == "Windows":
         try:
             import win32com.client
             shell = win32com.client.Dispatch("Shell.Application")
             bin_folder = shell.NameSpace(10)      # ssfBITBUCKET
+            orig_parent = str(original.parent).strip().lower()
+            orig_name = original.name.strip().lower()
             for item in bin_folder.Items():
-                if str(bin_folder.GetDetailsOf(item, 1)).strip().lower() == \
-                        str(original.parent).strip().lower():
-                    if str(item.Name).strip().lower() == original.name.strip().lower():
-                        item.InvokeVerb("UNDELETE")
-                        return f"'{original.name}' restored from the Recycle Bin."
+                # System.ItemPathDisplay is the shell's full original path;
+                # GetDetailsOf(1) is the parent folder — older fallback.
+                item_path = str(item.ExtendedProperty("System.ItemPathDisplay")
+                                or "").strip().lower()
+                parent = str(bin_folder.GetDetailsOf(item, 1)).strip().lower()
+                if (item_path == str(original).strip().lower()
+                        or (parent == orig_parent
+                            and str(item.Name).strip().lower() == orig_name)):
+                    item.InvokeVerb("UNDELETE")
+                    for _ in range(30):   # ponytail: 3 s fixed poll
+                        if original.exists():
+                            return f"'{original.name}' restored from the Recycle Bin."
+                        time.sleep(0.1)
+                    break
         except Exception as e:
             print(f"[file] Recycle Bin restore failed: {e}")
     return (f"'{original.name}' is in the Recycle Bin — I could not pull it back "
@@ -236,6 +251,17 @@ def _follow_known_folder(target: Path) -> Path:
         return target
     except Exception:
         return target
+
+def _names_a_file(raw: str) -> bool:
+    """Does this path argument already name a FILE (the canonical contract's
+    path=<file> half)? A suffix is the only evidence for paths that do not
+    exist yet; an existing path answers for itself — dotted folder names are
+    therefore not misread as files."""
+    try:
+        p = _resolve_path(raw)
+        return p.suffix != "" and (not p.exists() or p.is_file())
+    except Exception:
+        return False
 
 def _format_size(b: int) -> str:
     for unit in ["B", "KB", "MB", "GB", "TB"]:
@@ -725,6 +751,20 @@ def file_controller(
     action = params.get("action", "").lower().strip()
     name   = params.get("name", "")
     path   = params.get("path") or params.get("folder") or ""
+
+    # ── canonical target contract ────────────────────────────────────────
+    # One form only: path=<folder> + name=<file>, or path=<file> with no
+    # name. Both halves naming the same file ("path=sales.xlsx,
+    # name=sales.xlsx" — dispatched live) is a double target; reject it
+    # with a structured error rather than silently preferring one half.
+    if name and _names_a_file(path):
+        return json.dumps({
+            "status": "invalid_args",
+            "error": (f"path {path!r} already names a file and name {name!r} "
+                      f"was also given — conflicting targets. Send "
+                      f"path=<folder> with name=<file>, or path=<file> alone."),
+        })
+
     if not path:
         # No path given: search the folder this task is currently working in
         # (set by earlier list/find/read), else the historical Desktop default.

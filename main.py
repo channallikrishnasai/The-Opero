@@ -23,6 +23,7 @@ from pathlib import Path
 
 from core.logger import get_logger
 from core.live_reconnect import is_clean_live_close
+from core.voice_state import VoiceGate, VoiceState, MicHealth
 from core.visual import (
     SEARCH_GUARD_TOOLS,
     UnknownConceptError,
@@ -31,9 +32,13 @@ from core.visual import (
     register_bundled_assets,
     route_search_request,
 )
-from core.voice_state import VoiceGate, VoiceState, MicHealth
 from core.context import (
-    current_utterance, env_cache, summarize_args, task_ctx, verdict,
+    authorize_dispatch, current_utterance, env_cache, resolve_tool_args,
+    summarize_args, task_ctx, verdict,
+)
+from core.voice_profiles import (
+    active_profile, active_profile_id, classify_voice_command,
+    get_profile, set_active_profile, strip_voice_clause, validate_profile,
 )
 from core import telemetry
 log = get_logger(__name__)
@@ -1046,6 +1051,9 @@ class OperaLive:
         self._visemes              = VisemeStream()
         self._last_out_logged      = ""      # de-dupes a re-sent transcript tail
         self._resume_reply         = ""      # where "Continue." picks up
+        # First thing the NEW session hears after a voice-profile switch: the
+        # leftover language clause, or the confirmation (spoken by the new voice).
+        self._pending_voice_first   = ""
         self._out_buf              = []      # live output transcript, fed by _receive_audio
         # Push-to-talk
         self._ptt_enabled          = False
@@ -1421,8 +1429,14 @@ class OperaLive:
         # must never re-enter the conversation as user speech.
         if not self._voice_gate.accept_transcript():
             return
-        # "Stop." / "Continue." are answered here, not by the model.
+        # "Stop." / "Continue." and the voice-profile commands are answered
+        # here, not by the model.
         if self.handle_speech_command(text):
+            self._last_user_speech = time.monotonic()
+            self.ui.write_log(f"You: {text}")
+            self._session_log.append(f"User: {text}")
+            return
+        if self.handle_voice_command(text):
             self._last_user_speech = time.monotonic()
             self.ui.write_log(f"You: {text}")
             self._session_log.append(f"User: {text}")
@@ -1536,8 +1550,8 @@ class OperaLive:
         # utterance (voice paths already append here).
         self._session_log.append(f"User: {text}")
         # "Stop." / "Continue." must not be handed to the model: the model is
-        # the thing being stopped.
-        if self.handle_speech_command(text):
+        # the thing being stopped. Voice-profile switches are local too.
+        if self.handle_speech_command(text) or self.handle_voice_command(text):
             self.ui.write_log(f"You: {text}")
             return
         asyncio.run_coroutine_threadsafe(
@@ -1701,6 +1715,56 @@ class OperaLive:
             # The loop went away between the check above and the hand-off; the
             # command was still consumed either way.
             return True
+        return True
+
+    # ── Voice profile ────────────────────────────────────────────────────────
+    #
+    # "Switch to a female voice" belongs to this machine, not the model: the
+    # model cannot change its own voice, so anything it receives comes back as
+    # "I cannot change my voice" while the profile never moves. The voice is
+    # baked into the session at connect time, so a switch is only real once the
+    # session is rebuilt — interrupt, save, reconnect, then confirm with the
+    # NEW voice.
+
+    def handle_voice_command(self, text: str) -> bool:
+        """Switch the local voice profile. True when the utterance was consumed."""
+        profile_id = classify_voice_command(text)
+        if not profile_id:
+            return False
+        log.info('[VOICE_CMD] raw="%s"', text)
+        log.info("[VOICE_CMD] intent=SET_VOICE profile=%s", profile_id)
+        if not validate_profile(profile_id, provider="gemini"):
+            # Unknown/unverified profile: consume the phrase (Gemini must never
+            # see it) but change nothing.
+            log.info("[VOICE_CMD] intent=SET_VOICE rejected profile=%s", profile_id)
+            return True
+        if active_profile_id() == profile_id:
+            log.info("[VOICE] profile=%s already active — no reconnect", profile_id)
+            return True
+        # Cut whatever is still leaving the speakers first — including audio
+        # the model already queued for "I cannot change my voice" before this
+        # command reached us.
+        q = self.audio_in_queue
+        if self._is_speaking or (q is not None and not q.empty()):
+            self.interrupt()
+        if not set_active_profile(profile_id):
+            return False
+        profile = get_profile(profile_id) or {}
+        voice_name = profile.get("voice_name") or "?"
+        log.info("[VOICE] profile=%s provider=%s voice=%s",
+                 profile_id, profile.get("provider"), voice_name)
+        log.info("[VOICE] reconnect_required=true")
+        self.ui.write_log(
+            f"SYS: Voice profile → {profile_id} ({voice_name}); reconnecting...")
+        # "Speak English in a female voice": only the voice half is ours — the
+        # language half still belongs to the model, in the NEW session (this
+        # one is seconds from being torn down).
+        rest = strip_voice_clause(text)
+        self._pending_voice_first = rest or (
+            f'Confirm the voice change by saying exactly: "Switched to the '
+            f'{profile_id} voice." Say nothing else.'
+        )
+        self.request_reconnect(keep_context=False, reason="voice profile")
         return True
 
     async def _continue_reply(self) -> None:
@@ -1927,7 +1991,7 @@ class OperaLive:
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=get_voice()
+                        voice_name=self._profile_voice_name()
                     )
                 )
             ),
@@ -1945,7 +2009,28 @@ class OperaLive:
         if self._tuned_live:
             cfg.update(self._tuning_config())
 
+        # Logged from the built config, not the profile: this is the value
+        # that actually goes on the wire for this session.
+        _prebuilt = cfg["speech_config"].voice_config.prebuilt_voice_config
+        log.info("[VOICE] profile=%s provider=gemini voice=%s",
+                 active_profile_id(), _prebuilt.voice_name)
         return types.LiveConnectConfig(**cfg)
+
+    @staticmethod
+    def _profile_voice_name() -> str:
+        """The active profile's Gemini voice — the exact name sent on the wire.
+
+        prebuilt_voice_config.voice_name is the documented channel for a
+        prebuilt Live voice; voice_name=None must never reach it, or the
+        session silently uses the server default while the profile claims
+        otherwise.
+        """
+        try:
+            name = (active_profile() or {}).get("voice_name")
+        except Exception as e:
+            log.debug("voice profile read failed: %s", e)
+            name = None
+        return name or get_voice()
 
     def _tuning_config(self) -> dict:
         """The optional knobs, kept apart so one bad field can be dropped wholesale.
@@ -2075,6 +2160,35 @@ class OperaLive:
                         **outcome,
                     },
                 )
+
+        # Reference safety net, two layers (Phase 7A.1):
+        #  1. Utterance-keyed authorization — the REQUEST's reference decides
+        #     the target; a concrete path the model picked cannot bypass an
+        #     ambiguous destructive request, and a unique reference is
+        #     canonicalised onto the tool's target keys.
+        #  2. Args-level resolution — a bare reference ("that file", "the
+        #     second one") the model put in a target arg resolves against the
+        #     task context; if it matches nothing recent, refuse and ask
+        #     instead of handing the raw phrase to the tool.
+        args, refusal = authorize_dispatch(
+            name, args,
+            current_utterance(self._live_utterance, self._session_log),
+        )
+        if refusal:
+            log.info("[CTX] refused %s: %s", name, refusal.get("result"))
+            return types.FunctionResponse(id=fc.id, name=name, response=refusal)
+        args, ref, resolved = resolve_tool_args(args)
+        if ref and not resolved:
+            log.info("[CTX] ambiguous reference %r for %s", ref, name)
+            return types.FunctionResponse(
+                id=fc.id, name=name,
+                response={"result":
+                          f"Reference '{ref}' is ambiguous — refused to guess. "
+                          "Ask the user which one they mean.",
+                          "status": "ambiguous_reference"},
+            )
+        if ref:
+            log.info("[CTX] %r -> %r", ref, resolved)
 
         if name == "save_memory":
             category = args.get("category", "notes")
@@ -2361,9 +2475,14 @@ class OperaLive:
             return False
 
     def _on_barge_in(self) -> None:
-        """The user talked over us: cut the answer and open the mic."""
-        if self._voice_gate.accept_mic():
-            return          # already stopped — a second trigger, ignore it
+        """The user talked over us: cut the answer and open the mic.
+
+        The safety‐gate check is kept so that a second (spurious) barge-in
+        while we are already stopped does not re‑open the mic unnecessarily.
+        """
+        # If we are already in LISTENING mode, ignore this second trigger.
+        if self._voice_gate.state is VoiceState.LISTENING:
+            return
         log.info("[OPERO] 🙋 Barge-in — cutting the reply short")
         self.interrupt()
 
@@ -2667,7 +2786,8 @@ class OperaLive:
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
-                                if self.handle_speech_command(full_in):
+                                if self.handle_speech_command(full_in) or \
+                                        self.handle_voice_command(full_in):
                                     # Consumed on this machine; the model's own
                                     # reply to it is noise, so drop it.
                                     self.ui.write_log(f"You: {full_in}")
@@ -3305,6 +3425,15 @@ class OperaLive:
                         self._awake = True
                         self.ui.set_state("LISTENING")
                         self.ui.write_log("SYS: OPERO online.")
+
+                    # A pending voice-profile switch speaks first: the sentence
+                    # is only true once THIS session carries the new voice, so
+                    # it is spoken by the voice it announces.
+                    if self._pending_voice_first:
+                        first = self._pending_voice_first
+                        self._pending_voice_first = ""
+                        log.info("[VOICE] session_reconfigured=true")
+                        self.speak(first)
 
                     if self._dashboard:
                         await self._dashboard.broadcast({"type": "status", "state": "active"})
