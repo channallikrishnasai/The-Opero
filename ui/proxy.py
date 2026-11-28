@@ -32,6 +32,9 @@ class OperaUI:
         self._win = MainWindow(face_path)
         self.root = _RootShim(self._app)
         self._win.show()
+        # OPERO's own visible cursor (core/agent_cursor.py). Must run on the GUI thread.
+        from core.agent_cursor import install as _install_agent_cursor
+        _install_agent_cursor()
 
     @property
     def muted(self) -> bool:

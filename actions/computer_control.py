@@ -165,6 +165,7 @@ def _smart_type(text: str, clear_first: bool = True) -> str:
 def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
     _require_pyautogui()
     if x is not None and y is not None:
+        _show_agent_cursor(x, y, "click")
         pyautogui.click(x, y, button=button, clicks=clicks)
         return f"{'Double-c' if clicks == 2 else 'C'}licked ({x}, {y}) [{button}]"
     pyautogui.click(button=button, clicks=clicks)
@@ -191,14 +192,25 @@ def _scroll(direction: str = "down", amount: int = 3) -> str:
     return f"Scrolled {direction} ×{amount}"
 
 
+def _show_agent_cursor(x: int, y: int, label: str) -> None:
+    """Show OPERO's own cursor marker at the point it is about to act on. Never blocks an action."""
+    try:
+        from core.agent_cursor import notify
+        notify(x, y, label)
+    except Exception:
+        pass
+
+
 def _move(x: int, y: int, duration: float = 0.3) -> str:
     _require_pyautogui()
+    _show_agent_cursor(x, y, "move")
     pyautogui.moveTo(x, y, duration=duration)
     return f"Mouse → ({x}, {y})"
 
 
 def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> str:
     _require_pyautogui()
+    _show_agent_cursor(x1, y1, "drag")
     pyautogui.moveTo(x1, y1, duration=0.2)
     pyautogui.dragTo(x2, y2, duration=duration, button="left")
     return f"Dragged ({x1},{y1}) → ({x2},{y2})"

@@ -108,6 +108,18 @@ def execute(parameters: dict) -> str:
                 return f"Removed Gmail connections ({', '.join(removed)})."
             return "Gmail is already disconnected on this device."
         return confirm.request("gmail-disconnect", "Disconnect Gmail", "Remove Gmail credentials from this device?", _disconnect)
+    if action in ("inbox", "important"):
+        # Inbox sorting and important mail use Gmail labels, so they need the OAuth connection.
+        from core import gmail_inbox
+        limit = max(1, min(30, int(parameters.get("limit", 20))))
+        try:
+            service = _service()
+        except RuntimeError as exc:
+            return str(exc)
+        if action == "important":
+            items = gmail_inbox.important_unread(service, limit=limit)
+            return gmail_inbox.format_groups({"Important": items}) if items else "No new important unread email."
+        return gmail_inbox.format_groups(gmail_inbox.group(gmail_inbox.list_inbox(service, limit=limit)))
     if action == "search":
         query = str(parameters.get("query", "")).strip()
         limit = max(1, min(20, int(parameters.get("limit", 10))))
@@ -161,9 +173,9 @@ def execute(parameters: dict) -> str:
 
 TOOL = {
     "name": "gmail",
-    "description": "Connect Gmail with OAuth or App Passcode, search/read email, save drafts, and send after confirmation.",
+    "description": "Connect Gmail with OAuth or App Passcode, list the inbox grouped into Important, Starred, Unread and Other, list new important mail, search/read email, save drafts, and send after confirmation.",
     "parameters": {"type": "OBJECT", "properties": {
-        "action": {"type": "string", "description": "status | connect | connect_app_passcode | disconnect | search | read | draft | send"},
+        "action": {"type": "string", "description": "status | connect | connect_app_passcode | disconnect | inbox | important | search | read | draft | send"},
         "query": {"type": "string"}, "message_id": {"type": "string"}, "limit": {"type": "integer"},
         "to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"},
         "email": {"type": "string"}, "password": {"type": "string"},

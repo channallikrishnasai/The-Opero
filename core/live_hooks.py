@@ -38,6 +38,18 @@ class LiveHooks:
             attach(OperoRoutineHost(ui, self.background), log_fn=lambda m: log.info(m))
         except Exception as e:
             log.warning("[Routines] not started: %s", e)
+        self.gmail_watch = None
+        try:
+            from actions import gmail
+            if gmail.TOKEN_FILE.is_file():  # only once Gmail is connected through OAuth
+                from core.gmail_inbox import ImportantWatch
+                self.gmail_watch = ImportantWatch(
+                    service_factory=gmail._service,
+                    notify=lambda text: ui.write_log(f"SYS: {text}"),
+                )
+                self.gmail_watch.start()
+        except Exception as e:
+            log.warning("[Gmail] important-mail watch not started: %s", e)
 
     def _background_call(self, name: str, args: dict) -> str:
         if name == "start_background_task":
