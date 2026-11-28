@@ -38,6 +38,12 @@ class LiveHooks:
             attach(OperoRoutineHost(ui, self.background), log_fn=lambda m: log.info(m))
         except Exception as e:
             log.warning("[Routines] not started: %s", e)
+        try:
+            from core.whatsapp_desktop_call import DesktopCallWatch
+            self.desktop_call_watch = DesktopCallWatch()
+            self.desktop_call_watch.start()
+        except Exception as e:
+            log.warning("[WhatsApp] desktop call watch not started: %s", e)
         self.gmail_watch = None
         try:
             from actions import gmail
