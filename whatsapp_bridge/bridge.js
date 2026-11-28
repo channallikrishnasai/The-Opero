@@ -96,6 +96,7 @@ function createClient() {
     qrCode = null;
     lastProgressAt = Date.now();
     console.log('[Bridge] ✅ WhatsApp Web connected');
+    void installCallDomWatch(client);
     try { fs.unlinkSync(path.join(__dirname, 'qr.txt')); } catch {}
   });
 
@@ -424,6 +425,55 @@ app.post('/messages', async (req, res) => {
 });
 
 // Busy mode on/off. Body: { enabled: true|false, message?: "..." }.
+
+// WhatsApp Web shows an incoming-call screen in the page even when the library gets no
+// call event. While busy mode is on, this watcher clicks Decline on that screen.
+// It only acts when the page shows an incoming call AND a Decline button, and it logs
+// what it does. Untested against a live ringing call: check the bridge log after one.
+async function installCallDomWatch(waClient) {
+  if (!waClient || !waClient.pupPage) return;
+  try {
+    waClient.pupPage.on('console', (msg) => {
+      const text = msg.text();
+      if (text.includes('[OperoCall]')) console.log(text);
+    });
+    await waClient.pupPage.evaluate(() => {
+      if (window.__operoCallWatch) return;
+      window.__operoCallWatch = true;
+      window.__operoBusy = false;
+      const DECLINE = /^(decline|reject|rechazar|recusar|ablehnen)$/i;
+      const INCOMING = /incoming (voice |video )?call|calling you|ringing/i;
+      setInterval(() => {
+        if (!window.__operoBusy) return;
+        const page = (document.body && document.body.innerText) || '';
+        if (!INCOMING.test(page)) return;
+        const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+        const decline = buttons.find((b) => {
+          const label = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '').trim();
+          return DECLINE.test(label.trim());
+        });
+        if (decline) {
+          decline.click();
+          console.log('[OperoCall] Declined an incoming call.');
+        }
+      }, 700);
+      console.log('[OperoCall] call watch installed');
+    });
+    await setPageBusyFlag(waClient, busyMode.enabled);
+    console.log('[Bridge] Call watch installed in WhatsApp Web');
+  } catch (e) {
+    console.log(`[Bridge] Call watch not installed: ${e.message}`);
+  }
+}
+
+async function setPageBusyFlag(waClient, enabled) {
+  try {
+    if (waClient && waClient.pupPage) {
+      await waClient.pupPage.evaluate((on) => { window.__operoBusy = !!on; }, !!enabled);
+    }
+  } catch (e) { /* page not ready yet; the install call sets it again */ }
+}
+
 // Missed-call watch. WhatsApp Web does not reliably deliver incoming-call events to the
 // library, but every call also appears in the chat as a call_log message. Busy mode
 // watches those and sends the busy message once per contact per 10 minutes.
@@ -479,6 +529,7 @@ app.post('/busy', async (req, res) => {
   busyMode.enabled = !!enabled;
   if (message && String(message).trim()) busyMode.message = String(message).trim();
   if (turningOn) await snapshotCallWatch();   // calls before this moment are not answered
+  await setPageBusyFlag(client, busyMode.enabled);
   startCallWatch();
   res.json({ ok: true, busy: busyMode });
 });
