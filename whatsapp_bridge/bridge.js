@@ -424,10 +424,62 @@ app.post('/messages', async (req, res) => {
 });
 
 // Busy mode on/off. Body: { enabled: true|false, message?: "..." }.
-app.post('/busy', (req, res) => {
+// Missed-call watch. WhatsApp Web does not reliably deliver incoming-call events to the
+// library, but every call also appears in the chat as a call_log message. Busy mode
+// watches those and sends the busy message once per contact per 10 minutes.
+let callWatchTimer = null;
+let callWatchBaseline = {};        // chat id -> timestamp of its last message when busy mode turned on
+const busyRepliedAt = {};          // chat id -> ms time of the last busy reply
+const BUSY_COOLDOWN_MS = 10 * 60 * 1000;
+
+async function snapshotCallWatch() {
+  callWatchBaseline = {};
+  if (!client || bridgeStatus !== 'connected') return;
+  try {
+    for (const c of await client.getChats()) {
+      if (c.lastMessage) callWatchBaseline[c.id._serialized] = c.lastMessage.timestamp;
+    }
+  } catch (e) {
+    console.log(`[Bridge] Could not take the call baseline: ${e.message}`);
+  }
+}
+
+async function checkMissedCalls() {
+  if (!busyMode.enabled || !client || bridgeStatus !== 'connected') return;
+  let chats;
+  try { chats = await client.getChats(); } catch (e) { return; }
+  for (const c of chats.slice(0, 25)) {
+    const m = c.lastMessage;
+    if (!m || c.isGroup || m.fromMe || m.type !== 'call_log') continue;
+    const id = c.id._serialized;
+    if (callWatchBaseline[id] === undefined) {        // not seen yet: record it, never answer it
+      callWatchBaseline[id] = m.timestamp;
+      continue;
+    }
+    if (m.timestamp <= callWatchBaseline[id]) continue;
+    callWatchBaseline[id] = m.timestamp;
+    if (busyRepliedAt[id] && Date.now() - busyRepliedAt[id] < BUSY_COOLDOWN_MS) continue;
+    busyRepliedAt[id] = Date.now();
+    try {
+      await client.sendMessage(id, busyMode.message);
+      console.log(`[Bridge] Busy mode: a call came from ${c.name || id}; sent the busy message`);
+    } catch (e) {
+      console.log(`[Bridge] Busy mode could not reply to ${c.name || id}: ${e.message}`);
+    }
+  }
+}
+
+function startCallWatch() {
+  if (!callWatchTimer) callWatchTimer = setInterval(() => { void checkMissedCalls(); }, 5000);
+}
+
+app.post('/busy', async (req, res) => {
   const { enabled, message } = req.body || {};
+  const turningOn = !!enabled && !busyMode.enabled;
   busyMode.enabled = !!enabled;
   if (message && String(message).trim()) busyMode.message = String(message).trim();
+  if (turningOn) await snapshotCallWatch();   // calls before this moment are not answered
+  startCallWatch();
   res.json({ ok: true, busy: busyMode });
 });
 
@@ -596,6 +648,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 async function main() {
   console.log('[Bridge] Starting OPERO WhatsApp Bridge...');
 
+  startCallWatch();
   const server = app.listen(API_PORT, '127.0.0.1', () => {
     console.log(`[Bridge] API server listening on http://127.0.0.1:${API_PORT}`);
   });
