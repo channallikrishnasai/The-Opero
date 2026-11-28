@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "OPERO Busy Call Decline",
+  "version": "1.0",
+  "description": "While OPERO busy mode is on, declines incoming WhatsApp Web calls in this tab.",
+  "content_scripts": [
+    {
+      "matches": ["https://web.whatsapp.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
