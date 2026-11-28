@@ -4,7 +4,8 @@
 // Every line this script writes starts with [OPERO] so it is easy to find in the console.
 (() => {
   const BUSY_URL = "http://127.0.0.1:8099/busy";
-  const DECLINE = /^(decline|reject|rechazar|recusar|ablehnen)$/i;
+  // WhatsApp labels the button "Decline Decline" (text plus a hidden label), so match the word anywhere.
+  const DECLINE = /(decline|reject|rechazar|recusar|ablehnen)/i;
   const INCOMING = /incoming (voice |video )?call|calling you|ringing|is calling/i;
   let busy = false;
   let lastState = "";
