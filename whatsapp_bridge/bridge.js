@@ -482,7 +482,7 @@ async function setPageBusyFlag(waClient, enabled) {
 let callWatchTimer = null;
 let callWatchBaseline = {};        // chat id -> timestamp of its last message when busy mode turned on
 const busyRepliedAt = {};          // chat id -> ms time of the last busy reply
-const BUSY_COOLDOWN_MS = 10 * 60 * 1000;
+const BUSY_COOLDOWN_MS = 60 * 1000;   // at most one busy reply per contact per minute
 
 // Newest call-log timestamp in a chat (0 when none). Reads recent messages rather than the
 // chat's last-message preview, which does not reliably show call entries.
