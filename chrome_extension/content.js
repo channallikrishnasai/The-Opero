@@ -11,7 +11,7 @@
   let lastState = "";
   let warnedNoCall = false;
 
-  console.log("[OPERO] call watcher started");
+  console.log("[OPERO] call watcher started (version 1.1, word-match Decline)");
 
   async function refreshBusy() {
     try {
