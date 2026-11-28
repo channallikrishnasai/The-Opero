@@ -21,12 +21,36 @@ def _url(path: str) -> str:
     return f"http://127.0.0.1:{BRIDGE_PORT}{path}"
 
 
+def _ensure_bridge(wait: float = 90.0) -> bool:
+    """Start the bridge if it is down, then wait until WhatsApp reports connected."""
+    import time
+    try:
+        from whatsapp_call import get_call_manager
+        get_call_manager().start()
+    except Exception:
+        return False
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            if requests.get(_url("/status"), timeout=3).json().get("status") == "connected":
+                return True
+        except (requests.RequestException, ValueError):
+            pass
+        time.sleep(2)
+    return False
+
+
 def _call(method: str, path: str, **kwargs):
-    """Return (ok, data_or_error_text). Never raises."""
+    """Return (ok, data_or_error_text). Never raises. Starts the bridge if it is down."""
     try:
         r = requests.request(method, _url(path), timeout=20, **kwargs)
     except requests.RequestException:
-        return False, "the WhatsApp bridge is not running"
+        if not _ensure_bridge():
+            return False, "the WhatsApp bridge could not be started or connected. Check the WhatsApp link."
+        try:
+            r = requests.request(method, _url(path), timeout=20, **kwargs)
+        except requests.RequestException:
+            return False, "the WhatsApp bridge stopped responding"
     try:
         data = r.json()
     except ValueError:

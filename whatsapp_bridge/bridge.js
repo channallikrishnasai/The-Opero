@@ -343,26 +343,53 @@ app.get('/chats', async (req, res) => {
   }
 });
 
-// Messages in one chat. :id is a chat id (e.g. 919876543210@c.us), or a chat name.
+// Finds one chat. Returns { chat } or { error, candidates }.
+// A name must match exactly, so a short name like "ma" can never reach "Namma Kutumba".
+// A phone number or chat id is resolved directly.
 async function findChat(query) {
-  const digits = String(query).replace(/[^0-9]/g, '');
-  if (/^\+?[0-9]{6,}$/.test(String(query).trim())) {
-    const id = await client.getNumberId(digits);
-    if (!id) return null;
-    return client.getChatById(id._serialized);
+  const q = String(query || '').trim();
+  if (q.includes('@')) {
+    return { chat: await client.getChatById(q) };
   }
-  const q = String(query).trim().toLowerCase();
+  if (/^\+?[0-9][0-9 ()-]{5,}$/.test(q)) {
+    const digits = q.replace(/[^0-9]/g, '');
+    const id = await client.getNumberId(digits);
+    if (!id) return { error: `No WhatsApp account for ${q}` };
+    return { chat: await client.getChatById(id._serialized) };
+  }
+  const lower = q.toLowerCase();
   const chats = await client.getChats();
-  return chats.find((c) => (c.name || '').toLowerCase() === q)
-      || chats.find((c) => (c.name || '').toLowerCase().includes(q))
-      || null;
+  const exact = chats.filter((c) => (c.name || '').toLowerCase() === lower);
+  if (exact.length === 1) return { chat: exact[0] };
+  if (exact.length > 1) return { error: `"${q}" matches ${exact.length} chats with that exact name`, candidates: exact.map((c) => c.name) };
+  const partial = chats.filter((c) => (c.name || '').toLowerCase().includes(lower));
+  if (partial.length === 1) return { chat: partial[0] };
+  if (partial.length > 1) {
+    return { error: `"${q}" is not an exact name. Did you mean one of these?`, candidates: partial.slice(0, 8).map((c) => c.name) };
+  }
+  return { error: `No chat named "${q}"` };
+}
+
+// WhatsApp Web sometimes reloads its page under us ("detached Frame", "Execution context
+// was destroyed"). Reconnect in the background and tell the caller to retry.
+const SESSION_ERROR = /detached|Execution context|Target closed|Session closed|Protocol error/i;
+function handleWaError(e, res) {
+  const message = (e && e.message) || String(e);
+  if (SESSION_ERROR.test(message)) {
+    console.log(`[Bridge] Session hiccup (${message.slice(0, 80)}). Reconnecting.`);
+    bridgeStatus = 'starting';
+    scheduleInit(2000);
+    return res.status(503).json({ error: 'WhatsApp is reconnecting. Try again in about a minute.' });
+  }
+  return res.status(500).json({ error: message });
 }
 
 app.get('/chats/:query/messages', async (req, res) => {
   if (!requireReady(res)) return;
   try {
-    const chat = await findChat(req.params.query);
-    if (!chat) return res.status(404).json({ error: 'No chat matches' });
+    const found = await findChat(req.params.query);
+    if (found.error) return res.status(404).json({ error: found.error, candidates: found.candidates || [] });
+    const chat = found.chat;
     const limit = Math.min(parseInt(req.query.limit || '20', 10), 100);
     const msgs = await chat.fetchMessages({ limit });
     res.json({
@@ -375,23 +402,24 @@ app.get('/chats/:query/messages', async (req, res) => {
       })),
     });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    handleWaError(e, res);
   }
 });
 
-// Send a text. Body: { to: "<phone or chat name>", text: "..." }.
+// Send a text. Body: { to: "<exact chat name | phone | chat id>", text: "..." }.
 // Replies only after WhatsApp accepts the message, with its id.
 app.post('/messages', async (req, res) => {
   if (!requireReady(res)) return;
   const { to, text } = req.body || {};
   if (!to || !text) return res.status(400).json({ error: 'to and text are required' });
   try {
-    const chat = await findChat(to);
-    if (!chat) return res.status(404).json({ error: `No chat matches "${to}"` });
+    const found = await findChat(to);
+    if (found.error) return res.status(404).json({ error: found.error, candidates: found.candidates || [] });
+    const chat = found.chat;
     const sent = await chat.sendMessage(text);
     res.json({ ok: true, chat: chat.name || chat.id.user, messageId: sent.id._serialized });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    handleWaError(e, res);
   }
 });
 

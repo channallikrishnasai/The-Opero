@@ -28,9 +28,18 @@ def test_send_reports_failed_when_bridge_rejects():
 
 
 def test_bridge_down_is_a_plain_failure():
-    with mock.patch.object(wc.requests, "request", side_effect=requests.ConnectionError("no")):
+    with mock.patch.object(wc.requests, "request", side_effect=requests.ConnectionError("no")),          mock.patch.object(wc, "_ensure_bridge", return_value=False):
         out = wc.whatsapp({"action": "list"})
-    assert "not running" in out and out.startswith("status=failed")
+    assert "could not be started" in out and out.startswith("status=failed")
+
+
+def test_bridge_down_is_started_and_the_call_retried():
+    ok = Resp(200, {"chats": []})
+    with mock.patch.object(wc.requests, "request", side_effect=[requests.ConnectionError("no"), ok]) as req,          mock.patch.object(wc, "_ensure_bridge", return_value=True) as ensure:
+        out = wc.whatsapp({"action": "list"})
+    ensure.assert_called_once()
+    assert req.call_count == 2
+    assert "No WhatsApp chats" in out
 
 
 def test_read_lists_messages():
