@@ -14,7 +14,11 @@ def test_notify_without_install_does_nothing():
 
 
 def test_marker_moves_when_requested_from_another_thread():
-    from PyQt6.QtWidgets import QApplication
+    try:
+        from PyQt6.QtWidgets import QApplication
+    except ImportError as e:  # e.g. CI Linux without libEGL: the cursor is a desktop feature
+        import pytest
+        pytest.skip(f"Qt is not available here: {e}")
     app = QApplication.instance() or QApplication([])
     assert ac.install() is True
     t = threading.Thread(target=lambda: ac.notify(300, 200, "click"))
