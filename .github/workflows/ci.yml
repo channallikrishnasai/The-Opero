@@ -15,10 +15,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install project and test tools
+      - name: Install dependencies and test tools
+        # setup.py is an installer script, not a build: CI installs the requirements directly.
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+          python -m pip install -r requirements.txt pytest ruff
       - name: Compile production modules
         run: python -m compileall -q main.py actions core dashboard memory ui
       - name: Check undefined names
