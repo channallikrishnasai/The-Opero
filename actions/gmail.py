@@ -173,7 +173,19 @@ def execute(parameters: dict) -> str:
 
 TOOL = {
     "name": "gmail",
-    "description": "Connect Gmail with OAuth or App Passcode, list the inbox grouped into Important, Starred, Unread and Other, list new important mail, search/read email, save drafts, and send after confirmation.",
+    "description": (
+        "Connect Gmail with OAuth or App Passcode, list the inbox grouped into Important, Starred, "
+        "Unread and Other, list new important mail, search/read email, save drafts, and send after "
+        "confirmation. "
+        "DRAFTS: when the user asks to draft, write or prepare a letter or email (for example 'make a "
+        "draft for my principal that I had an accident'), write the COMPLETE letter yourself in the "
+        "body: a subject line, a proper greeting, the full message in clear paragraphs (what happened, "
+        "the dates, the reason for absence, what is being done about it, a request, and a polite closing "
+        "with the user's name). Use action=draft. The draft is saved in Gmail Drafts and is NOT sent. "
+        "The recipient must be an email address: if the user only gives a role or name (such as "
+        "'my principal'), ask for the address and do not guess it. Tell the user where the draft is and "
+        "that they can review it before sending."
+    ),
     "parameters": {"type": "OBJECT", "properties": {
         "action": {"type": "string", "description": "status | connect | connect_app_passcode | disconnect | inbox | important | search | read | draft | send"},
         "query": {"type": "string"}, "message_id": {"type": "string"}, "limit": {"type": "integer"},
