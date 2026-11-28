@@ -2404,6 +2404,11 @@ class MainWindow(QMainWindow):
         use_avatar = style_name == "avatar" and talking is not None and talking.available
         # Stack order: 0 = background, 1 = male avatar, 2 = HUD canvas.
         layer.setCurrentIndex(1 if use_avatar else 2)
+        # QStackedLayout (StackAll) paints every layer, so hide the one not in use;
+        # otherwise the avatar showed through the drawn face.
+        if talking is not None:
+            talking.setVisible(use_avatar)
+        self.hud.setVisible(not use_avatar)
         # If the avatar is unavailable, the HUD canvas draws the drawn face instead.
         try:
             self.hud.hud_style = "face" if style_name == "avatar" and not use_avatar else style_name
