@@ -78,3 +78,4 @@ data/
 # WhatsApp login sessions (credentials) and diagnostics
 whatsapp_bridge/.wwebjs_auth*/
 whatsapp_bridge/wa_diag*.js
+ui_*.png
