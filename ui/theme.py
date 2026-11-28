@@ -9,14 +9,14 @@ log = get_logger(__name__)
 
 class C:
     BG        = "#00060a"
-    PANEL     = "#010d14"
-    PANEL2    = "#010f18"
-    BORDER    = "#0d3347"
-    BORDER_B  = "#1a5c7a"
-    BORDER_A  = "#0f4060"
+    PANEL     = "#06151d"   # glass: a little lighter and bluer than before
+    PANEL2    = "#081b26"
+    BORDER    = "#14465c"   # softer edges
+    BORDER_B  = "#22708f"
+    BORDER_A  = "#1a5874"
     PRI       = "#00d4ff"
-    PRI_DIM   = "#007a99"
-    PRI_GHO   = "#001f2e"
+    PRI_DIM   = "#0a8fb0"
+    PRI_GHO   = "#0a2a3a"
     ACC       = "#ff6b00"
     ACC2      = "#ffcc00"
     GREEN     = "#00ff88"
