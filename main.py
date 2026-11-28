@@ -60,6 +60,8 @@ from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
 from core.action_loader        import discover_actions
+from core.live_hooks           import LiveHooks, LIVE_DECLARATIONS
+from core.tool_dispatch        import wrap_for_model
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
 from core.wake_word            import (
@@ -648,6 +650,7 @@ class OperaLive:
         self.ui.get_plugins = self._plugin_registry.list_for_ui
         self.ui.get_plugin_settings = self._plugin_registry.settings_schemas  # ⚙ settings tab
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
+        self._hooks = LiveHooks(self.ui)        # background tasks, routines, AgntID, untrusted wrap
 
         # The 3D background draws one star node per feature the assistant can
         # actually run — inline tools, discovered actions, and live plugins.
@@ -1198,6 +1201,7 @@ class OperaLive:
         # discovered. Rename the assistant, add a plugin or move to another OS
         # and this follows without anyone editing a prompt.
         _all_decls = (TOOL_DECLARATIONS
+                      + LIVE_DECLARATIONS
                       + self._action_registry.get_tool_declarations()
                       + self._plugin_registry.get_tool_declarations())
         _names = {(d.get("name") if isinstance(d, dict) else getattr(d, "name", ""))
@@ -1333,6 +1337,10 @@ class OperaLive:
                 id=fc.id, name=name,
                 response={"result": "ok", "silent": True}
             )
+
+        hooked = await self._hooks.try_run(fc, args)
+        if hooked is not None:
+            return hooked
 
         loop   = asyncio.get_event_loop()
         result = "Done."
@@ -1471,6 +1479,7 @@ class OperaLive:
         # something like a phone call already ringing, is exactly the noise the
         # non-blocking call was meant to avoid. Tools that declared nothing get
         # the API default and behave as they always have.
+        result = wrap_for_model(name, result)
         _sched = (self._action_registry.scheduling(name)
                   or self._plugin_registry.scheduling(name))
         _extra = {"scheduling": _sched} if _sched else {}

@@ -23,7 +23,9 @@ const fs = require('fs');
 
 // ── Config ───────────────────────────────────────────────────────────────────
 const API_PORT = parseInt(process.env.WA_BRIDGE_PORT || '8099', 10);
-const DATA_DIR = path.join(__dirname, '.wwebjs_auth');
+// Chromium fails silently when its profile path is too long (Windows MAX_PATH),
+// and the project folder path is already long. Keep the profile in a short folder.
+const DATA_DIR = process.env.WA_AUTH_DIR || path.join(process.env.USERPROFILE || __dirname, 'opero-wa-auth');
 const CHROME_CANDIDATES = [
   process.env.WA_CHROME_PATH,
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
@@ -38,7 +40,11 @@ let qrCode = null;
 let incomingCalls = [];          // [{ id, from, fromName, isVideo, timestamp, answered }]
 let activeCall = null;           // currently active call object
 let client = null;
-let initializing = false;        // guards overlapping client (re)initialisations
+let recentIncoming = [];         // [{ from, body, type, timestamp }] for OPERO to read
+// Busy mode: when on, every incoming call is declined and the caller gets this message.
+// In memory only, so it resets when the bridge restarts.
+let busyMode = { enabled: false, message: 'I am busy right now. I will get back to you soon.' };
+let initializing = false;       // guards overlapping client (re)initialisations
 let resetting = false;           // guards overlapping pairing resets
 let shuttingDown = false;
 let consecutiveResets = 0;       // breaks a LOGOUT -> reset -> LOGOUT loop
@@ -51,6 +57,9 @@ const SESSION_DIR = path.join(DATA_DIR, 'session');
 function createClient() {
   client = new Client({
     authStrategy: new LocalAuth({ dataPath: DATA_DIR }),
+    // WhatsApp Web shows a loading bar forever to browsers that identify as
+    // headless. A normal desktop Chrome user-agent gets the QR login page.
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
     puppeteer: {
       headless: true,
       // whatsapp-web.js pulls puppeteer-core, which does not download a
@@ -149,6 +158,18 @@ function createClient() {
     incomingCalls.push(callEntry);
     console.log(`[Bridge] 📞 Incoming call from ${fromName} (${call.from})`);
 
+    // Busy mode: decline at once and tell the caller, if the user turned it on.
+    if (busyMode.enabled) {
+      try {
+        await call.reject();
+        callEntry.rejected = true;
+        await client.sendMessage(call.from, busyMode.message);
+        console.log(`[Bridge] 🔕 Busy mode: declined call from ${fromName} and sent the busy message`);
+      } catch (e) {
+        console.log(`[Bridge] Busy mode could not decline the call from ${fromName}: ${e.message}`);
+      }
+    }
+
     // Auto-remove after 60 seconds if not answered
     setTimeout(() => {
       const idx = incomingCalls.findIndex(c => c.id === call.id);
@@ -160,7 +181,15 @@ function createClient() {
   });
 
   client.on('message', async (msg) => {
-    // Could be used for call-related notifications
+    // Keep incoming messages so OPERO can read them later (GET /messages/recent).
+    if (msg.fromMe) return;
+    recentIncoming.push({
+      from: msg.from,
+      body: msg.body,
+      type: msg.type,
+      timestamp: msg.timestamp,
+    });
+    if (recentIncoming.length > 100) recentIncoming.shift();
   });
 
   return client;
@@ -281,6 +310,105 @@ app.get('/contacts/:phone', async (req, res) => {
   } catch (e) {
     res.json({ name: phone, phone: phone });
   }
+});
+
+// ── Chats and messages ───────────────────────────────────────────────────────
+
+function requireReady(res) {
+  if (!client || bridgeStatus !== 'connected') {
+    res.status(503).json({ error: 'WhatsApp is not connected yet' });
+    return false;
+  }
+  return true;
+}
+
+// Recent chats, newest first.
+app.get('/chats', async (req, res) => {
+  if (!requireReady(res)) return;
+  try {
+    const limit = Math.min(parseInt(req.query.limit || '20', 10), 100);
+    const chats = (await client.getChats()).slice(0, limit);
+    res.json({
+      chats: chats.map((c) => ({
+        id: c.id._serialized,
+        name: c.name || c.id.user,
+        unread: c.unreadCount,
+        isGroup: c.isGroup,
+        timestamp: c.timestamp,
+        lastMessage: c.lastMessage ? (c.lastMessage.body || '') : '',
+      })),
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Messages in one chat. :id is a chat id (e.g. 919876543210@c.us), or a chat name.
+async function findChat(query) {
+  const digits = String(query).replace(/[^0-9]/g, '');
+  if (/^\+?[0-9]{6,}$/.test(String(query).trim())) {
+    const id = await client.getNumberId(digits);
+    if (!id) return null;
+    return client.getChatById(id._serialized);
+  }
+  const q = String(query).trim().toLowerCase();
+  const chats = await client.getChats();
+  return chats.find((c) => (c.name || '').toLowerCase() === q)
+      || chats.find((c) => (c.name || '').toLowerCase().includes(q))
+      || null;
+}
+
+app.get('/chats/:query/messages', async (req, res) => {
+  if (!requireReady(res)) return;
+  try {
+    const chat = await findChat(req.params.query);
+    if (!chat) return res.status(404).json({ error: 'No chat matches' });
+    const limit = Math.min(parseInt(req.query.limit || '20', 10), 100);
+    const msgs = await chat.fetchMessages({ limit });
+    res.json({
+      chat: chat.name || chat.id.user,
+      messages: msgs.map((m) => ({
+        fromMe: m.fromMe,
+        body: m.body,
+        type: m.type,
+        timestamp: m.timestamp,
+      })),
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Send a text. Body: { to: "<phone or chat name>", text: "..." }.
+// Replies only after WhatsApp accepts the message, with its id.
+app.post('/messages', async (req, res) => {
+  if (!requireReady(res)) return;
+  const { to, text } = req.body || {};
+  if (!to || !text) return res.status(400).json({ error: 'to and text are required' });
+  try {
+    const chat = await findChat(to);
+    if (!chat) return res.status(404).json({ error: `No chat matches "${to}"` });
+    const sent = await chat.sendMessage(text);
+    res.json({ ok: true, chat: chat.name || chat.id.user, messageId: sent.id._serialized });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Busy mode on/off. Body: { enabled: true|false, message?: "..." }.
+app.post('/busy', (req, res) => {
+  const { enabled, message } = req.body || {};
+  busyMode.enabled = !!enabled;
+  if (message && String(message).trim()) busyMode.message = String(message).trim();
+  res.json({ ok: true, busy: busyMode });
+});
+
+app.get('/busy', (req, res) => res.json({ busy: busyMode }));
+
+// Incoming messages received since the bridge started (newest last).
+app.get('/messages/recent', (req, res) => {
+  const limit = Math.min(parseInt(req.query.limit || '20', 10), 100);
+  res.json({ messages: recentIncoming.slice(-limit) });
 });
 
 // ── Session recovery ─────────────────────────────────────────────────────────

@@ -180,7 +180,60 @@ TOOL_DECLARATIONS = [
             "required": [],
         },
     },
+    {
+        "name": "start_background_task",
+        "description": (
+            "Start a longer job that runs in the background while the conversation "
+            "continues: research a topic from several sources, or a multi-step task "
+            "that needs many tool calls. Use it when the user asks for something that "
+            "will take minutes, e.g. 'research this for ten minutes'. "
+            "Quick questions and single actions do not need it."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "task": {"type": "STRING", "description": "What to do, in full."},
+                "minutes": {"type": "NUMBER", "description": "Optional time budget in minutes."},
+            },
+            "required": ["task"],
+        },
+    },
+    {
+        "name": "background_task_status",
+        "description": "List background tasks, or check one by id. Use when the user asks how a task is going.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"task_id": {"type": "STRING", "description": "Optional task id."}},
+            "required": [],
+        },
+    },
+    {
+        "name": "cancel_background_task",
+        "description": "Stop a background task by id.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"task_id": {"type": "STRING", "description": "The task id to stop."}},
+            "required": ["task_id"],
+        },
+    },
 ]
+
+
+# Tools whose output is text written by someone else (pages, mail, files, messages).
+# Their results go to the model inside an UNTRUSTED block, so instructions in them
+# are read as data (see core/outcome.py and core/prompt.txt).
+UNTRUSTED_TOOLS = frozenset({
+    "web_search", "browser_control", "gmail", "google_workspace", "file_processor",
+    "instagram_get_inbox", "instagram_get_user_info", "screen_process", "recall_memory",
+    "whatsapp",
+})
+
+
+def wrap_for_model(name: str, result) -> str:
+    """Mark outside content as data before the model reads it. Other results pass through."""
+    from core.outcome import untrusted
+    text = result if isinstance(result, str) else str(result)
+    return untrusted(name, text) if name in UNTRUSTED_TOOLS else result
 
 
 class ToolDispatcher:
@@ -213,6 +266,15 @@ class ToolDispatcher:
         self.ui.get_plugin_settings = self._plugin_registry.settings_schemas
         self.ui.request_say = None  # set by OperaLive after init
 
+        # Background tasks and routines share one BackgroundTasks; routines start their scheduler here.
+        from core.background import BackgroundTasks
+        self._background = BackgroundTasks(ui=ui)
+        try:
+            from core.routines.desktop import OperoRoutineHost, attach
+            attach(OperoRoutineHost(ui, self._background), log_fn=lambda m: log.info(m))
+        except Exception as e:
+            log.warning("[Routines] not started: %s", e)
+
     def get_all_declarations(self) -> list:
         """Return inline + file-backed + plugin tool declarations."""
         return (TOOL_DECLARATIONS
@@ -235,6 +297,23 @@ class ToolDispatcher:
 
         log.info("🔧 %s  %s", name, args)
         opero.ui.set_state("THINKING")
+
+        from core.agent_gate import is_routed, run_routed
+        if is_routed(name):
+            prompt = getattr(opero, "last_user_text", "") or f"Run {name}"
+            outcome = await run_routed(name, args, prompt)
+            if outcome.source == "denied" or not outcome.ok:
+                # Show the denial/error on the HUD; the model reads the text and speaks it.
+                opero.ui.write_log(f"SYS: {outcome.text}")
+            if not opero.ui.muted:
+                opero.ui.set_state("LISTENING")
+            # Only text the tool itself produced is outside content. Our own denial and
+            # error messages are not, so they are not wrapped.
+            text = wrap_for_model(name, outcome.text) if outcome.ok else outcome.text
+            return types.FunctionResponse(
+                id=fc.id, name=name,
+                response={"result": text, "source": outcome.source}
+            )
 
         if name == "save_memory":
             from memory.memory_manager import update_memory
@@ -267,6 +346,20 @@ class ToolDispatcher:
                               ) if items else "I have not changed anything I can undo yet."
                 else:
                     result = await loop.run_in_executor(None, undo_stack.undo_last)
+
+            elif name in ("start_background_task", "background_task_status", "cancel_background_task"):
+                from core.background import BackgroundTasks
+                bg = getattr(self, "_background", None)
+                if bg is None:
+                    bg = self._background = BackgroundTasks(ui=self.ui)
+                if name == "start_background_task":
+                    mins = args.get("minutes")
+                    result = await loop.run_in_executor(
+                        None, lambda: bg.start(args.get("task", ""), minutes=float(mins) if mins else None))
+                elif name == "background_task_status":
+                    result = await loop.run_in_executor(None, lambda: bg.status(args.get("task_id") or None))
+                else:
+                    result = await loop.run_in_executor(None, lambda: bg.cancel(args.get("task_id", "")))
 
             elif name == "screen_process":
                 import time as _t_mod
@@ -376,6 +469,7 @@ class ToolDispatcher:
             opero.ui.set_state("LISTENING")
 
         log.info(f"[OPERO] 📤 {name} → {str(result)[:80]}")
+        result = wrap_for_model(name, result)
 
         _sched = (self._action_registry.scheduling(name)
                   or self._plugin_registry.scheduling(name))

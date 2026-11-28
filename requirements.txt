@@ -95,3 +95,7 @@ nvidia-ml-py                 # system_monitor + the HUD's GPU meter (NVIDIA)
 # macOS / Linux OS actions (volume, brightness, reminders) shell out to native
 # tools (pactl / brightnessctl / osascript / systemd), so no extra Python
 # packages are needed there — nothing Windows-specific is ever pulled in.
+
+# AgntID runtime integration (core/agent_gate.py) and OPERO MCP server
+agntid-sdk>=0.2.0
+fastmcp>=2.14,<3

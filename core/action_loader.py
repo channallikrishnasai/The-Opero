@@ -247,3 +247,18 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
     registry._all_records = all_records
     logger(f"Action discovery complete: {len(valid)} active.")
     return registry
+
+
+# Adapted from Mark 57 (FatihMakes, CC BY-NC 4.0), see THIRD_PARTY_NOTICES.md.
+META_KEYS = ("tier", "brief")
+
+
+def strip_meta(decls):
+    """Declarations without META_KEYS; a declaration without them passes through unchanged."""
+    out = []
+    for decl in decls:
+        if isinstance(decl, dict) and any(k in decl for k in META_KEYS):
+            out.append({k: v for k, v in decl.items() if k not in META_KEYS})
+        else:
+            out.append(decl)
+    return out

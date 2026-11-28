@@ -474,3 +474,17 @@ def get_assemblyai_key() -> str | None:
 
 def save_assemblyai_key(key: str) -> None:
     _patch_config(assemblyai_api_key=(key or "").strip())
+
+
+# Adapted from Mark 57 (FatihMakes, CC BY-NC 4.0), see THIRD_PARTY_NOTICES.md.
+def get_providers() -> dict:
+    """The providers block of config/api_keys.json, or an empty dict."""
+    val = load_api_keys().get("providers")
+    return dict(val) if isinstance(val, dict) else {}
+
+
+def get_provider_config(provider_id: str) -> dict:
+    """Stored settings for one provider: address, model, key, limits."""
+    creds = get_providers().get("creds")
+    val = creds.get(provider_id) if isinstance(creds, dict) else None
+    return dict(val) if isinstance(val, dict) else {}
