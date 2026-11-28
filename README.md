@@ -266,3 +266,8 @@ Made with ❤️ in India 🇮🇳
 **[⭐ Star this repo](https://github.com/channallikrishnasai/The-Opero) if OPERO made your day easier!**
 
 </div>
+
+## AgntID runtime-security demo
+
+OPERO checks each tool call against its AgntID runtime and the task it is running.
+See [docs/AGNTID_DEMO.md](docs/AGNTID_DEMO.md) for the three-verdict demo, how to run it, and its limits.
