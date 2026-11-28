@@ -1,0 +1,37 @@
+{
+  "generated_utc": "2026-11-28T08:54:02+00:00",
+  "proxy": "http://localhost:8082/mcp",
+  "tool": "demo_get_ticket",
+  "results": [
+    {
+      "scenario": "1. no task context",
+      "prompt": "(none)",
+      "task_opened": false,
+      "final_outcome": "denied",
+      "verdict": "deny",
+      "verdict_code": "TASK_CONTEXT_MISSING",
+      "reason": "Task context is required for intent-protected calls. Open a task and pass agntid_task_id on the tool call.",
+      "audit_event": "audit-8052c8f16966"
+    },
+    {
+      "scenario": "2. task for this ticket",
+      "prompt": "Check the status of ticket LAB-TKT-100",
+      "task_opened": true,
+      "final_outcome": "success",
+      "verdict": "allow",
+      "verdict_code": "DECISION_CALL_allow",
+      "reason": "Tool execution completed.",
+      "audit_event": "audit-18037df6b4d5"
+    },
+    {
+      "scenario": "3. task for an unrelated prompt",
+      "prompt": "Draft a birthday message for a friend",
+      "task_opened": true,
+      "final_outcome": "denied",
+      "verdict": "deny",
+      "verdict_code": "DECISION_CALL_deny",
+      "reason": "The request was denied by intent validation.",
+      "audit_event": "audit-ceebf080d9fd"
+    }
+  ]
+}
