@@ -484,12 +484,24 @@ let callWatchBaseline = {};        // chat id -> timestamp of its last message w
 const busyRepliedAt = {};          // chat id -> ms time of the last busy reply
 const BUSY_COOLDOWN_MS = 10 * 60 * 1000;
 
+// Newest call-log timestamp in a chat (0 when none). Reads recent messages rather than the
+// chat's last-message preview, which does not reliably show call entries.
+async function latestCallTime(chat) {
+  const msgs = await chat.fetchMessages({ limit: 5 });
+  let latest = 0;
+  for (const m of msgs) {
+    if (m.type === 'call_log' && !m.fromMe && m.timestamp > latest) latest = m.timestamp;
+  }
+  return latest;
+}
+
 async function snapshotCallWatch() {
   callWatchBaseline = {};
   if (!client || bridgeStatus !== 'connected') return;
   try {
-    for (const c of await client.getChats()) {
-      if (c.lastMessage) callWatchBaseline[c.id._serialized] = c.lastMessage.timestamp;
+    const chats = (await client.getChats()).filter((c) => !c.isGroup).slice(0, 12);
+    for (const c of chats) {
+      try { callWatchBaseline[c.id._serialized] = await latestCallTime(c); } catch (e) { /* skip */ }
     }
   } catch (e) {
     console.log(`[Bridge] Could not take the call baseline: ${e.message}`);
@@ -500,16 +512,17 @@ async function checkMissedCalls() {
   if (!busyMode.enabled || !client || bridgeStatus !== 'connected') return;
   let chats;
   try { chats = await client.getChats(); } catch (e) { return; }
-  for (const c of chats.slice(0, 25)) {
-    const m = c.lastMessage;
-    if (!m || c.isGroup || m.fromMe || m.type !== 'call_log') continue;
+  for (const c of chats.filter((x) => !x.isGroup).slice(0, 12)) {
     const id = c.id._serialized;
+    let latest;
+    try { latest = await latestCallTime(c); } catch (e) { continue; }
+    if (!latest) continue;
     if (callWatchBaseline[id] === undefined) {        // not seen yet: record it, never answer it
-      callWatchBaseline[id] = m.timestamp;
+      callWatchBaseline[id] = latest;
       continue;
     }
-    if (m.timestamp <= callWatchBaseline[id]) continue;
-    callWatchBaseline[id] = m.timestamp;
+    if (latest <= callWatchBaseline[id]) continue;
+    callWatchBaseline[id] = latest;
     if (busyRepliedAt[id] && Date.now() - busyRepliedAt[id] < BUSY_COOLDOWN_MS) continue;
     busyRepliedAt[id] = Date.now();
     try {
