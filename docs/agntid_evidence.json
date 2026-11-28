@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-11-28T08:54:02+00:00",
+  "generated_utc": "2026-11-28T09:04:18+00:00",
   "proxy": "http://localhost:8082/mcp",
   "tool": "demo_get_ticket",
   "results": [
@@ -11,7 +11,7 @@
       "verdict": "deny",
       "verdict_code": "TASK_CONTEXT_MISSING",
       "reason": "Task context is required for intent-protected calls. Open a task and pass agntid_task_id on the tool call.",
-      "audit_event": "audit-8052c8f16966"
+      "audit_event": "audit-bc613024c140"
     },
     {
       "scenario": "2. task for this ticket",
@@ -21,7 +21,7 @@
       "verdict": "allow",
       "verdict_code": "DECISION_CALL_allow",
       "reason": "Tool execution completed.",
-      "audit_event": "audit-18037df6b4d5"
+      "audit_event": "audit-62e8ade51cae"
     },
     {
       "scenario": "3. task for an unrelated prompt",
@@ -29,9 +29,9 @@
       "task_opened": true,
       "final_outcome": "denied",
       "verdict": "deny",
-      "verdict_code": "DECISION_CALL_deny",
+      "verdict_code": "DECISION_CALL_LOW_CONFIDENCE",
       "reason": "The request was denied by intent validation.",
-      "audit_event": "audit-ceebf080d9fd"
+      "audit_event": "audit-e5216b1fd576"
     }
   ]
 }

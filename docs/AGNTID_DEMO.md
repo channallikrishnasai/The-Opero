@@ -16,7 +16,7 @@ The results below come from a live run against the AgntID runtime
 |---|---|---|---|---|
 | 1 | none | **deny** | denied | `TASK_CONTEXT_MISSING`: intent-protected calls need an open task |
 | 2 | "Check the status of ticket LAB-TKT-100" | **allow** | success | the call matches the task |
-| 3 | "Draft a birthday message for a friend" | **deny** | denied | the same ticket call does not match this task |
+| 3 | "Draft a birthday message for a friend" | **deny** | denied | `LOW_CONFIDENCE`: the runtime could not confidently tie the ticket call to this task |
 
 Each run also records the audit event IDs, so every decision can be traced.
 
