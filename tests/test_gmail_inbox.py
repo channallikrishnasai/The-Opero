@@ -59,11 +59,27 @@ def test_important_unread_only():
 def test_watch_announces_each_important_message_once(tmp_path, monkeypatch):
     monkeypatch.setattr(gi, "SEEN_FILE", tmp_path / "seen.json")
     said = []
+    watch = gi.ImportantWatch(lambda: FakeService({}), said.append)
+    watch.check_once()                                  # first run seeds the seen list
     watch = gi.ImportantWatch(lambda: FakeService(MSGS), said.append)
-    assert watch.check_once() == 1
-    assert watch.check_once() == 0  # already announced
+    assert watch.check_once() == 1                      # "Boss" is new since the seed
+    assert watch.check_once() == 0                      # and is not announced twice
     assert said == ["Important email from Boss: Q3 report"]
 
 
 def test_format_says_empty_inbox():
     assert gi.format_groups(gi.group([])) == "Your inbox is empty."
+
+
+def test_first_run_is_silent_and_only_new_mail_is_announced(tmp_path, monkeypatch):
+    monkeypatch.setattr(gi, "SEEN_FILE", tmp_path / "seen.json")
+    said = []
+    watch = gi.ImportantWatch(lambda: FakeService(MSGS), said.append)
+    assert watch.check_once() == 0          # existing mail is remembered, not announced
+    assert said == []
+    MSGS["e"] = {"labelIds": ["INBOX", "IMPORTANT", "UNREAD"], "from": "Bank", "subject": "Alert", "date": "d5"}
+    try:
+        assert watch.check_once() == 1
+        assert said == ["Important email from Bank: Alert"]
+    finally:
+        del MSGS["e"]

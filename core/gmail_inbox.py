@@ -109,6 +109,10 @@ class ImportantWatch:
 
     def check_once(self) -> int:
         service = self._service_factory()
+        if not SEEN_FILE.exists():
+            # First run: remember the mail that is already there, so nothing old is announced.
+            _save_seen({m["id"] for m in important_unread(service)})
+            return 0
         seen = _load_seen()
         fresh = new_important(service, seen)
         for m in fresh:
