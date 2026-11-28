@@ -53,13 +53,19 @@ def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
             from duckduckgo_search import DDGS
 
     results = []
-    with DDGS() as ddgs:
-        for r in ddgs.text(query, max_results=max_results):
-            results.append({
-                "title":   r.get("title",  ""),
-                "snippet": r.get("body",   ""),
-                "url":     r.get("href",   ""),
-            })
+    try:
+        with DDGS() as ddgs:
+            for r in ddgs.text(query, max_results=max_results):
+                results.append({
+                    "title":   r.get("title",  ""),
+                    "snippet": r.get("body",   ""),
+                    "url":     r.get("href",   ""),
+                })
+    except Exception as e:
+        # "No results found" is an empty answer, not a failure: let the caller say so.
+        if "no results" in str(e).lower():
+            return []
+        raise
     return results
 
 

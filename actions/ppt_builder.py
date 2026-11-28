@@ -171,6 +171,8 @@ def _build_presentation(
         txBox = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(width), Inches(height))
         tf = txBox.text_frame
         tf.word_wrap = True
+        if not text:
+            return  # empty text has no run to style (a blank subtitle used to crash the deck)
         p = tf.paragraphs[0]
         p.text = text
         if align == "center":

@@ -240,16 +240,17 @@ def _scrape_trending(region: str = "TR", max_results: int = 8) -> list[dict]:
         r    = requests.get(url, headers=HEADERS, timeout=12)
         html = r.text
 
-        titles   = re.findall(r'"title":\{"runs":\[\{"text":"([^"]+)"\}\]', html)
-        channels = re.findall(r'"ownerText":\{"runs":\[\{"text":"([^"]+)"', html)
-
+        # Only real video entries count. Matching every "title" on the page picked
+        # up menu labels ("Playback", "General") when the page had no videos at all.
         results, seen = [], set()
-        for i, title in enumerate(titles):
-            if title in seen or len(title) < 5:
+        for chunk in html.split('"videoRenderer":{')[1:]:
+            t = re.search(r'"title":\{"runs":\[\{"text":"([^"]+)"', chunk)
+            if not t or t.group(1) in seen or len(t.group(1)) < 5:
                 continue
-            seen.add(title)
-            channel = channels[i] if i < len(channels) else "Unknown"
-            results.append({"rank": len(results) + 1, "title": title, "channel": channel})
+            seen.add(t.group(1))
+            c = re.search(r'"ownerText":\{"runs":\[\{"text":"([^"]+)"', chunk)
+            results.append({"rank": len(results) + 1, "title": t.group(1),
+                            "channel": c.group(1) if c else "Unknown"})
             if len(results) >= max_results:
                 break
 
