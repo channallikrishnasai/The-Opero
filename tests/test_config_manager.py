@@ -188,7 +188,7 @@ def test_hud_style_invalid_falls_back(tmp_path):
     try:
         cm.CONFIG_FILE = test_cfg
         cm.save_hud_style("neon")
-        assert cm.get_hud_style() == "face"
+        assert cm.get_hud_style() == "avatar"
     finally:
         cm.CONFIG_FILE = original_config_file
 

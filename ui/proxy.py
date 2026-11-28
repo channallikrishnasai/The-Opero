@@ -194,6 +194,9 @@ class OperaUI:
             self._win.hud.push_visemes(frames, hop, at)
         except Exception:
             pass
+        talking = getattr(self._win, "_talking", None)
+        if talking is not None and talking.available:
+            talking.viseme_frames(frames, hop, at - time.time())
 
     def notify_phone_connected(self) -> None:
         self._win.notify_phone_connected()
@@ -291,5 +294,8 @@ class OperaUI:
         self.set_state("SPEAKING")
 
     def stop_speaking(self):
+        talking = getattr(self._win, "_talking", None)
+        if talking is not None:
+            talking.mouth_close()
         if not self.muted:
             self.set_state("LISTENING")

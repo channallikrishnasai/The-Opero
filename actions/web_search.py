@@ -63,6 +63,31 @@ def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
     return results
 
 
+def _ddg_news(query: str, max_results: int = 6) -> list[dict]:
+    """DuckDuckGo news articles (title, snippet, url, date)."""
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                category=RuntimeWarning,
+                message=r"This package .* has been renamed to .*",
+            )
+            from duckduckgo_search import DDGS
+
+    results = []
+    with DDGS() as ddgs:
+        for r in ddgs.news(query, max_results=max_results):
+            results.append({
+                "title":   r.get("title",  ""),
+                "snippet": r.get("body",   ""),
+                "url":     r.get("url") or r.get("href", ""),
+                "date":    r.get("date",   ""),
+            })
+    return results
+
+
 def _format_ddg(query: str, results: list[dict]) -> str:
     if not results:
         return f"No results found for: {query}"
@@ -181,7 +206,24 @@ def web_search(
     except Exception:
         return _format_ddg(query, results)
 def _news(query: str = "") -> str:
-    return "News not available."
+    """Top headlines for the opening briefing. Never raises."""
+    query = (query or "top world news today").strip()
+    try:
+        results = _ddg_news(query, max_results=6)
+    except Exception as e:
+        return f"Search failed: {e}"
+    if not results:
+        return f"No news found for: {query}"
+    lines = [f"Top headlines for: {query}\n"]
+    for i, r in enumerate(results, 1):
+        head = f"{i}. {r['title']}" + (f" ({r['date']})" if r.get("date") else "")
+        lines.append(head)
+        if r.get("snippet"):
+            lines.append(f"   {r['snippet']}")
+        if r.get("url"):
+            lines.append(f"   {r['url']}")
+        lines.append("")
+    return "\n".join(lines).strip()
 
 # ── OPERO tool registration ───────────────────────────────────────────────────
 TOOL = {

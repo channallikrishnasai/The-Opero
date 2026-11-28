@@ -79,3 +79,7 @@ data/
 whatsapp_bridge/.wwebjs_auth*/
 whatsapp_bridge/wa_diag*.js
 ui_*.png
+
+# Male avatar assets (third-party, large). See README "Male avatar" to restore.
+ui/face/three/
+ui/face/male.glb

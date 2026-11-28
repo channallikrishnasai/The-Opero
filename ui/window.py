@@ -292,10 +292,15 @@ class MainWindow(QMainWindow):
             _inner_stack_layout.setStackingMode(
                 QStackedLayout.StackingMode.StackAll)
             _inner_stack_layout.addWidget(self._webgl_bg)
+            # Male TalkingHead face sits between the background and the HUD canvas.
+            from ui.talking_face import TalkingFace
+            self._talking = TalkingFace()
+            _inner_stack_layout.addWidget(self._talking)
             _inner_stack_layout.addWidget(self.hud)
-            _inner_stack_layout.setCurrentIndex(1)
+            self._hud_stack_layout = _inner_stack_layout
             _hud_wrapper_layout.addWidget(_inner_stack)
         else:
+            self._talking = None
             _hud_wrapper_layout.addWidget(self.hud)
 
         # Stack: 0 = animated HUD (with optional 3D bg), 1 = live camera
@@ -2367,37 +2372,62 @@ class MainWindow(QMainWindow):
                 text-align: left; padding: 0 10px; }}
             QPushButton:hover {{ color: {C.WHITE}; border: 1px solid {C.BORDER_B}; }}"""
         _labels = {
-            "face": "  HUD: REALISTIC FACE",
-            "orb":  "✨  HUD: GRADIENT ORB",
-            "core": "◉  HUD: REACTOR CORE",
+            "avatar": "  HUD: MALE AVATAR",
+            "face":   "  HUD: REALISTIC FACE",
+            "orb":    "✨  HUD: GRADIENT ORB",
+            "core":   "◉  HUD: REACTOR CORE",
         }
         _tips = {
-            "face": "A realistic human face with hair, skin and expressive features. "
-                    "Tap to switch to the gradient orb.",
-            "orb":  "An animated gradient orb with colour-shifting rings and spark "
-                    "particles. Tap to switch to the reactor core.",
-            "core": "A reactor core that turns with the state and moves with your "
-                    "voice. Tap to switch to the realistic face.",
+            "avatar": "A male avatar whose mouth moves with OPERO's voice. "
+                      "Tap to switch to the drawn realistic face.",
+            "face":   "A drawn human face with hair and expression. "
+                      "Tap to switch to the gradient orb.",
+            "orb":    "An animated gradient orb with colour-shifting rings and spark "
+                      "particles. Tap to switch to the reactor core.",
+            "core":   "A reactor core that turns with the state and moves with your "
+                      "voice. Tap to switch to the male avatar.",
         }
-        self._hud_btn.setText(_labels.get(style_name, _labels["face"]))
+        self._hud_btn.setText(_labels.get(style_name, _labels["avatar"]))
         self._hud_btn.setStyleSheet(style)
         self._hud_btn.setToolTip(_tips.get(style_name, ""))
+        self._apply_face_view(style_name)
+
+    def _apply_face_view(self, style_name: str | None = None):
+        """Show the male TalkingHead face for the 'face' style, else the HUD canvas."""
+        if style_name is None:
+            from memory.config_manager import get_hud_style
+            style_name = get_hud_style()
+        layer = getattr(self, "_hud_stack_layout", None)
+        if layer is None:
+            return
+        talking = getattr(self, "_talking", None)
+        use_avatar = style_name == "avatar" and talking is not None and talking.available
+        # Stack order: 0 = background, 1 = male avatar, 2 = HUD canvas.
+        layer.setCurrentIndex(1 if use_avatar else 2)
+        # If the avatar is unavailable, the HUD canvas draws the drawn face instead.
+        try:
+            self.hud.hud_style = "face" if style_name == "avatar" and not use_avatar else style_name
+            self.hud.update()
+        except Exception:
+            pass
 
     def _toggle_hud_style(self):
-        """Cycle through the three centrepieces: face → orb → core → face.
+        """Cycle the centrepieces: avatar → drawn face → orb → core → avatar.
         All objects stay in memory, so switching is instant."""
         from memory.config_manager import get_hud_style, save_hud_style
         current = get_hud_style()
-        _cycle = {"face": "orb", "orb": "core", "core": "face"}
-        want = _cycle.get(current, "face")
+        _cycle = {"avatar": "face", "face": "orb", "orb": "core", "core": "avatar"}
+        want = _cycle.get(current, "avatar")
         save_hud_style(want)
         try:
             self.hud.hud_style = want
             self.hud.update()
         except Exception:
             pass
+        self._apply_face_view(want)
         self._refresh_hud_btn()
         _msg = {
+            "avatar": "SYS: HUD switched to the male avatar.",
             "face": "SYS: HUD switched to the realistic face.",
             "orb":  "SYS: HUD switched to the gradient orb.",
             "core": "SYS: HUD switched to the reactor core.",
