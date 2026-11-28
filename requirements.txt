@@ -97,5 +97,5 @@ nvidia-ml-py                 # system_monitor + the HUD's GPU meter (NVIDIA)
 # packages are needed there — nothing Windows-specific is ever pulled in.
 
 # AgntID runtime integration (core/agent_gate.py) and OPERO MCP server
-agntid-sdk>=0.2.0
+agntid-sdk @ git+https://github.com/AGNTID-AI/agntid-python.git
 fastmcp>=2.14,<3
