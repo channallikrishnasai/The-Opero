@@ -1,3 +1,4 @@
+import pytest
 """The whatsapp tool talks to the bridge; sends report done only when the bridge accepted them."""
 from unittest import mock
 
@@ -15,16 +16,43 @@ class Resp:
         return self._data
 
 
-def test_send_reports_done_only_when_bridge_accepts():
-    with mock.patch.object(wc.requests, "request", return_value=Resp(200, {"ok": True, "chat": "Ravi", "messageId": "m1"})):
-        out = wc.whatsapp({"action": "send", "to": "Ravi", "text": "hi"})
-    assert out.startswith("status=done action=whatsapp")
+@pytest.fixture
+def confirm_screen():
+    """Bind the on-screen confirmation with a fake screen, and unbind it afterwards."""
+    from core import confirm
+    shown = []
+    confirm.bind(lambda title, detail: shown.append((title, detail)), lambda: None)
+    yield shown
+    confirm._show_cb = None
+    confirm._hide_cb = None
+    confirm._pending = None
 
 
-def test_send_reports_failed_when_bridge_rejects():
-    with mock.patch.object(wc.requests, "request", return_value=Resp(404, {"error": 'No chat matches "x"'})):
-        out = wc.whatsapp({"action": "send", "to": "x", "text": "hi"})
-    assert out.startswith("status=failed action=whatsapp")
+def test_send_waits_for_confirmation_then_reports_done(confirm_screen):
+    from core import confirm
+    with mock.patch.object(wc.requests, "request", return_value=Resp(200, {"ok": True, "chat": "Maa", "messageId": "m1"})) as req:
+        out = wc.whatsapp({"action": "send", "to": "Maa", "text": "hi"})
+        assert "CONFIRMATION_PENDING" in out
+        assert confirm_screen and confirm_screen[0][0] == "Send WhatsApp message"
+        req.assert_not_called()  # nothing is sent before the user confirms
+        result = confirm._pending.run()  # what the CONFIRM button runs
+    assert req.call_count == 1
+    assert result.startswith("status=done action=whatsapp")
+
+
+def test_send_is_refused_when_no_confirmation_screen_is_connected():
+    with mock.patch.object(wc.requests, "request") as req:
+        out = wc.whatsapp({"action": "send", "to": "Maa", "text": "hi"})
+    req.assert_not_called()
+    assert "cannot confirm" in out
+
+
+def test_send_reports_failed_when_bridge_rejects(confirm_screen):
+    from core import confirm
+    with mock.patch.object(wc.requests, "request", return_value=Resp(404, {"error": 'No chat named "x"'})):
+        wc.whatsapp({"action": "send", "to": "x", "text": "hi"})
+        result = confirm._pending.run()
+    assert result.startswith("status=failed action=whatsapp")
 
 
 def test_bridge_down_is_a_plain_failure():

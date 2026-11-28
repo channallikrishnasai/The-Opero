@@ -82,8 +82,16 @@ def _read(chat: str, limit: int) -> str:
 
 
 def _send(to: str, text: str) -> str:
+    """Ask for confirmation on screen first; the message goes out only when the user presses CONFIRM."""
     if not to or not text:
         return outcome.ask("whatsapp", "who should I message, and what should it say?")
+    from core import confirm
+    return confirm.request("whatsapp-send", "Send WhatsApp message",
+                           f"To: {to}\n\n{text[:300]}",
+                           lambda: _deliver(to, text))
+
+
+def _deliver(to: str, text: str) -> str:
     ok, data = _call("POST", "/messages", json={"to": to, "text": text})
     if not ok:
         return outcome.failed("whatsapp", data, to=to)
